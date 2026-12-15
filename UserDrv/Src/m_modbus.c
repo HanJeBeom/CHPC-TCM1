@@ -39,11 +39,8 @@
 
 #define Modbus_FunCode_Exception_Responses		0x80	/* It response that MSB of function code is '1' by Slave when exception like a invalid data address occured. */
 
-#define MAX_QUANTITY_OF_READ_BITS		2000U
-#define MAX_QUANTITY_OF_WRITE_BITS		1968U
-#define MAX_QUANTITY_OF_READ_REGS		125U
-#define MAX_QUANTITY_OF_WRITE_REGS		123U
-#define MAX_QUANTITY_OF_WRITE_4X_REGS	121U
+#define MAX_QUANTITY_OF_WRITE	0x0079
+#define MAX_QUANTITY_OF_READ	0x007D
 
 /*****************************************************************************/
 /** DATATYPES ****************************************************************/
@@ -456,10 +453,9 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 {
 	volatile uint8_t const *RxPacket = NULL;
 	volatile uint16_t ADU_Index = 0;
-	Modbus_ExCode_et Return_Value = Modbus_ExCode_Slave_Failure;
+	Modbus_ExCode_et Return_Value = Modbus_ExCode_Illegal_DataValue;
 	uint16_t Rxed_CRC16 = 0x0;
 	uint16_t LoopCount = 0;
-	uint16_t pdu_len = 0;
 
 	switch( frame_format )
 	{
@@ -474,32 +470,25 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 					modbus_rx->MBAP_Header.Protocol_ID = ( ( uint16_t )RxPacket[ 2 ] << 8 ) | ( uint16_t )RxPacket[ 3 ];
 					modbus_rx->MBAP_Header.Unit_ID = RxPacket[ 6 ];
 
-					if( ( 0U == modbus_rx->MBAP_Header.Protocol_ID ) && ( 2U <= modbus_rx->MBAP_Header.Length ) )
-					{
-						ADU_Index = 7;
-						pdu_len = modbus_rx->MBAP_Header.Length - 1U;
-						Return_Value = Modbus_ExCode_Normal;
-					}
+					ADU_Index = 7;
+					Return_Value = Modbus_ExCode_Normal;
 				}
 			}
 			break;
 		case 'A': /* ASCII */
 			if( ( MODBUS_ASCII_MINIMUM_BYTES <= rx_cnt ) && ( MODBUS_ASCII_MAXIMUM_BYTES >= rx_cnt ) )
 			{
-				uint16_t rx_hex_bytes = 0;
 				modbus_rx->start_code = rx_buf[ 0 ];
 				modbus_rx->end_code = ( ( uint16_t )rx_buf[ rx_cnt - 2 ] << 8 ) | ( uint16_t )rx_buf[ rx_cnt - 1 ];
 				if( ( modbus_rx->start_code == Modbus_ASCII_Start_Code ) && ( modbus_rx->end_code == Modbus_ASCII_End_Code ) )
 				{
-					rx_hex_bytes = ascii_to_hex( rx_buf + 1, rx_cnt - 3, RxHex ); /* Slave Address ~ LRC */
+					ascii_to_hex( rx_buf + 1, rx_cnt - 3, RxHex ); /* Slave Address ~ LRC */
 					modbus_rx->checksum = RxHex[ ( ( rx_cnt - 3 ) >> 1 ) - 1 ]; /* LRC Check */
-					if( ( 3U <= rx_hex_bytes ) &&
-						( modbus_rx->checksum == generate_lrc( RxHex, ( ( rx_cnt - 5 ) >> 1 ) ) ) )
+					if( modbus_rx->checksum == generate_lrc( RxHex, ( ( rx_cnt - 5 ) >> 1 ) ) )
 					{
 						modbus_rx->MBAP_Header.Unit_ID = RxHex[ 0 ]; /* Slave Address */
 						RxPacket = RxHex;
 						ADU_Index = 1;
-						pdu_len = rx_hex_bytes - 2U;
 						Return_Value = Modbus_ExCode_Normal;
 					}
 				}
@@ -514,7 +503,6 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 					RxPacket = rx_buf;
 					ADU_Index = 0;
 					modbus_rx->MBAP_Header.Unit_ID = RxPacket[ ADU_Index++ ]; /*	Slave ID	*/
-					pdu_len = rx_cnt - 3U;
 					Return_Value = Modbus_ExCode_Normal;
 				}
 			}
@@ -545,20 +533,6 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 				|| ( modbus_rx->function_code == Modbus_FunCode_Read_Write_4X_Reg )
 				)
 			{
-				if( ( modbus_rx->function_code != Modbus_FunCode_Read_Write_4X_Reg ) && ( 5U != pdu_len ) )
-				{
-					Return_Value = Modbus_ExCode_Illegal_DataValue;
-				}
-				else if( ( modbus_rx->function_code == Modbus_FunCode_Read_Write_4X_Reg ) && ( pdu_len < 10U ) )
-				{
-					Return_Value = Modbus_ExCode_Illegal_DataValue;
-				}
-
-				if( Modbus_ExCode_Normal != Return_Value )
-				{
-					return ( Return_Value );
-				}
-
 				modbus_rx->starting_address_read = ( uint16_t )RxPacket[ ADU_Index++ ] << 8;
 				modbus_rx->starting_address_read |= ( uint16_t )RxPacket[ ADU_Index++ ];
 				modbus_rx->no_of_registers_read = ( uint16_t )RxPacket[ ADU_Index++ ] << 8;
@@ -571,45 +545,38 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 				else
 				{
 					uint32_t max_quantity = 0U;
-					uint32_t max_request_quantity = 0U;
 					uint16_t start_addr = 0U;
-					uint32_t last_addr = 0U;
-					uint32_t requested_last_addr = 0U;
+					uint16_t last_addr = 0U;
 					switch( modbus_rx->function_code )
 					{
 						case Modbus_FunCode_Read_Coil_Status:
 							max_quantity = db->CoilsCnt;
-							max_request_quantity = MAX_QUANTITY_OF_READ_BITS;
 							start_addr = db->CoilsStart;
 							break;
 						case Modbus_FunCode_Read_Input_Status:
 							max_quantity = db->DInputsCnt;
-							max_request_quantity = MAX_QUANTITY_OF_READ_BITS;
 							start_addr = db->DInputsStart;
 							break;
 						case Modbus_FunCode_Read_Input_Reg:
 							max_quantity = db->InputsCnt;
-							max_request_quantity = MAX_QUANTITY_OF_READ_REGS;
 							start_addr = db->InputsStart;
 							break;
 						case Modbus_FunCode_Read_Holding_Reg:
-						case Modbus_FunCode_Read_Write_4X_Reg:
+							case Modbus_FunCode_Read_Write_4X_Reg:
 							max_quantity = db->HoldingsCnt;
-							max_request_quantity = MAX_QUANTITY_OF_READ_REGS;
 							start_addr = db->HoldingsStart;
 							break;
 					}
 
-					last_addr = ( uint32_t )start_addr + max_quantity - 1U;
-					requested_last_addr = ( uint32_t )modbus_rx->starting_address_read + modbus_rx->no_of_registers_read - 1U;
+					last_addr = start_addr + max_quantity - 1;
 
 					if( ( max_quantity < modbus_rx->no_of_registers_read )
-						|| ( max_request_quantity < modbus_rx->no_of_registers_read ) )
+						|| ( MAX_QUANTITY_OF_READ < modbus_rx->no_of_registers_read ) )
 					{
 						Return_Value = Modbus_ExCode_Illegal_DataValue;
 					}
 					else if( ( modbus_rx->starting_address_read < start_addr ) ||
-							 ( requested_last_addr > last_addr )
+							 ( ( modbus_rx->starting_address_read + modbus_rx->no_of_registers_read - 1 ) > last_addr )
 							 )
 					{
 						Return_Value = Modbus_ExCode_Illegal_Address;
@@ -623,26 +590,6 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 				|| ( modbus_rx->function_code == Modbus_FunCode_Read_Write_4X_Reg )
 				)
 			{
-				if( ( ( modbus_rx->function_code == Modbus_FunCode_Force_Single_Coil ) ||
-					  ( modbus_rx->function_code == Modbus_FunCode_Force_Holding_Reg ) ) && ( 5U != pdu_len ) )
-				{
-					Return_Value = Modbus_ExCode_Illegal_DataValue;
-				}
-				else if( ( ( modbus_rx->function_code == Modbus_FunCode_Force_Multiple_Coils ) ||
-						   ( modbus_rx->function_code == Modbus_FunCode_Preset_Multiple_Reg ) ) && ( pdu_len < 6U ) )
-				{
-					Return_Value = Modbus_ExCode_Illegal_DataValue;
-				}
-				else if( ( modbus_rx->function_code == Modbus_FunCode_Read_Write_4X_Reg ) && ( pdu_len < 10U ) )
-				{
-					Return_Value = Modbus_ExCode_Illegal_DataValue;
-				}
-
-				if( Modbus_ExCode_Normal != Return_Value )
-				{
-					return ( Return_Value );
-				}
-
 				modbus_rx->starting_address_write = ( uint16_t )RxPacket[ ADU_Index++ ] << 8;
 				modbus_rx->starting_address_write |= ( uint16_t )RxPacket[ ADU_Index++ ];
 
@@ -652,38 +599,6 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 					modbus_rx->no_of_registers_write = ( uint16_t )RxPacket[ ADU_Index++ ] << 8;
 					modbus_rx->no_of_registers_write |= ( uint16_t )RxPacket[ ADU_Index++ ];
 					modbus_rx->byte_count = RxPacket[ ADU_Index++ ];
-
-					if( modbus_rx->function_code == Modbus_FunCode_Force_Multiple_Coils )
-					{
-						uint16_t expected_byte_count = ( modbus_rx->no_of_registers_write + 7U ) >> 3;
-						if( ( modbus_rx->byte_count != expected_byte_count ) ||
-							( pdu_len != ( 6U + modbus_rx->byte_count ) ) )
-						{
-							Return_Value = Modbus_ExCode_Illegal_DataValue;
-						}
-					}
-					else if( ( modbus_rx->function_code == Modbus_FunCode_Preset_Multiple_Reg ) ||
-							 ( modbus_rx->function_code == Modbus_FunCode_Read_Write_4X_Reg ) )
-					{
-						uint16_t expected_byte_count = modbus_rx->no_of_registers_write << 1;
-						uint16_t expected_pdu_len = 6U + modbus_rx->byte_count;
-
-						if( modbus_rx->function_code == Modbus_FunCode_Read_Write_4X_Reg )
-						{
-							expected_pdu_len = 10U + modbus_rx->byte_count;
-						}
-
-						if( ( modbus_rx->byte_count != expected_byte_count ) ||
-							( pdu_len != expected_pdu_len ) )
-						{
-							Return_Value = Modbus_ExCode_Illegal_DataValue;
-						}
-					}
-				}
-
-				if( Modbus_ExCode_Normal != Return_Value )
-				{
-					return ( Return_Value );
 				}
 
 				if( ( !modbus_rx->no_of_registers_write ) && ( ( modbus_rx->function_code != Modbus_FunCode_Force_Single_Coil )
@@ -694,23 +609,21 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 				else
 				{
 					uint16_t start_addr = 0U;
-					uint32_t last_addr = 0U;
-					uint32_t requested_last_addr = 0U;
+					uint16_t last_addr = 0U;
 
 					if( modbus_rx->function_code == Modbus_FunCode_Force_Multiple_Coils )
 					{
 						if( ( modbus_rx->no_of_registers_write > db->CoilsCnt )
-							|| ( modbus_rx->no_of_registers_write > MAX_QUANTITY_OF_WRITE_BITS ) )
+							|| ( modbus_rx->no_of_registers_write > MAX_QUANTITY_OF_WRITE ) )
 						{
 							Return_Value = Modbus_ExCode_Illegal_DataValue;
 						}
 						else
 						{
 							start_addr = db->CoilsStart;
-							last_addr = ( uint32_t )start_addr + db->CoilsCnt - 1U;
-							requested_last_addr = ( uint32_t )modbus_rx->starting_address_write + modbus_rx->no_of_registers_write - 1U;
+							last_addr = start_addr + db->CoilsCnt - 1;
 							if( ( modbus_rx->starting_address_write < start_addr ) ||
-								( requested_last_addr > last_addr ) )
+								( modbus_rx->starting_address_write + modbus_rx->no_of_registers_write - 1 > last_addr ) )
 							{
 								Return_Value = Modbus_ExCode_Illegal_Address;
 							}
@@ -734,19 +647,15 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 							 || ( modbus_rx->function_code == Modbus_FunCode_Read_Write_4X_Reg ) )
 					{
 						if( ( modbus_rx->no_of_registers_write > db->HoldingsCnt )
-							|| ( ( modbus_rx->function_code == Modbus_FunCode_Preset_Multiple_Reg ) &&
-								 ( modbus_rx->no_of_registers_write > MAX_QUANTITY_OF_WRITE_REGS ) )
-							|| ( ( modbus_rx->function_code == Modbus_FunCode_Read_Write_4X_Reg ) &&
-								 ( modbus_rx->no_of_registers_write > MAX_QUANTITY_OF_WRITE_4X_REGS ) ) )
+							|| ( modbus_rx->no_of_registers_write > MAX_QUANTITY_OF_WRITE ) )
 						{
 							Return_Value = Modbus_ExCode_Illegal_DataValue;
 						}
 						else
 						{
 							start_addr = db->HoldingsStart;
-							last_addr = ( uint32_t )start_addr + db->HoldingsCnt - 1U;
-							requested_last_addr = ( uint32_t )modbus_rx->starting_address_write + modbus_rx->no_of_registers_write - 1U;
-							if( ( modbus_rx->starting_address_write < start_addr ) || ( requested_last_addr > last_addr ) )
+							last_addr = start_addr + db->HoldingsCnt - 1;
+							if( modbus_rx->starting_address_write + modbus_rx->no_of_registers_write - 1 > last_addr )
 							{
 								Return_Value = Modbus_ExCode_Illegal_Address;
 							}
@@ -765,22 +674,12 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 					}
 					else if( modbus_rx->function_code == Modbus_FunCode_Force_Single_Coil )
 					{
-						last_addr = ( uint32_t )db->CoilsStart + db->CoilsCnt - 1U;
-						if( ( modbus_rx->starting_address_write < db->CoilsStart ) ||
-							( modbus_rx->starting_address_write > last_addr ) )
+						if( modbus_rx->starting_address_write > db->CoilsStart + db->CoilsCnt - 1 )
 						{
 							Return_Value = Modbus_ExCode_Illegal_Address;
 						}
 						else
 						{
-							uint16_t coil_value = ( uint16_t )RxPacket[ ADU_Index ] << 8;
-							coil_value |= ( uint16_t )RxPacket[ ADU_Index + 1U ];
-							if( ( coil_value != 0xFF00U ) && ( coil_value != 0x0000U ) )
-							{
-								Return_Value = Modbus_ExCode_Illegal_DataValue;
-								return ( Return_Value );
-							}
-
 							modbus_rx->no_of_registers_write = 0; /* Force set */
 							modbus_rx->byte_count = 2; /* Force set */
 
@@ -796,9 +695,7 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 					}
 					else if( modbus_rx->function_code == Modbus_FunCode_Force_Holding_Reg )
 					{
-						last_addr = ( uint32_t )db->HoldingsStart + db->HoldingsCnt - 1U;
-						if( ( modbus_rx->starting_address_write < db->HoldingsStart ) ||
-							( modbus_rx->starting_address_write > last_addr ) )
+						if( modbus_rx->starting_address_write > db->HoldingsStart + db->HoldingsCnt - 1 )
 						{
 							Return_Value = Modbus_ExCode_Illegal_Address;
 						}
@@ -937,16 +834,19 @@ uint16_t MbSlaveBuildResponseFrame( uint8_t frame_format, uint16_t txn_id, uint1
 		FrameBin[ ADU_Index++ ] = ( uint8_t )( *response_data >> 8 );
 		FrameBin[ ADU_Index++ ] = ( uint8_t )( *response_data & 0xFF );
 	}
-	else if( function_code == Modbus_FunCode_Force_Single_Coil )
+#if(0)
+	/*	by KangMinSoo	2017-03-21	*/
+	else if(function_code == Modbus_FunCode_Force_Single_Coil)
 	{
-		if( NULL == response_data ) return 0;
-
 		FrameBin[ ADU_Index++ ] =  ( uint8_t )( starting_address >> 8 );
 		FrameBin[ ADU_Index++ ] =  ( uint8_t )( starting_address & 0xFF );
 
-		FrameBin[ ADU_Index++ ] =  ( uint8_t )( response_data[ 0 ] & 0xFF );
-		FrameBin[ ADU_Index++ ] =  ( uint8_t )( response_data[ 0 ] >> 8 );
+		/* Why is the byte order reversed compared to others? */
+		FrameBin[ ADU_Index++ ] =  ( uint8_t )( ( response_data[0]) & 0xFF );
+		FrameBin[ ADU_Index++ ] =  ( uint8_t )( response_data[0] >> 8 );
+		/* Why is the byte order reversed compared to others? */
 	}
+#endif
 
 	if( frame_format == 'T' )
 	{

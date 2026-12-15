@@ -39,7 +39,8 @@ extern "C" {
 //#define NTC_PGA 0  // PGA = log 2 (GAIN  1)
 //#define TC_PGA 6   // PGA = log 2 (GAIN 64)
 
-#define MEDIAN_FILTER_SZ 3
+#define MEDIAN_FILTER_SZ 7
+#define TC_MEDIAN_FILTER_SZ 7
 
 #define MAX_ADC_DEV 2
 #define MAX_ADC_CH 2
@@ -390,7 +391,7 @@ typedef struct ad7124_init_param_struct_Tag
 typedef struct median_filter_struct_Tag
 {
     int32_t buf[ MAX_ADC_CH ][ MEDIAN_FILTER_SZ ];
-    int32_t idx;
+    uint8_t idx[ MAX_ADC_CH ];
     uint8_t valid_count[ MAX_ADC_CH ];
 } mf_st;
 
@@ -422,6 +423,7 @@ typedef struct ad7124_dev_struct_Tag
     uint8_t txbuf[ 32 ];
     int32_t RawValue[ MAX_ADC_CH ];
     int32_t Value[ MAX_ADC_CH ];
+    uint32_t ErrorValue[ MAX_ADC_CH ];
     mf_st mf;
     ad7124_status_ut Status;
     sensor_et type[ MAX_ADC_CH ];
@@ -437,10 +439,15 @@ typedef struct AD7124_struct_st
     uint16_t (*GetSamplePeriod)( uint8_t ch );
     int32_t (*GetRawValue)( uint8_t ch );
     int32_t (*GetValue)( uint8_t ch );
+    uint32_t (*GetError)( uint8_t ch );
+    void (*SetActiveDeviceMask)( uint8_t mask );
+    uint8_t (*GetActiveDeviceMask)( void );
+    void (*SetChannelExclusive)( uint8_t ch, uint8_t enable );
     void (*ApplyCalibData)( uint8_t ch, uint32_t gain, uint32_t offset );
     void (*CalibrateRTD)( uint8_t ch, uint8_t pga );
     void (*CalibrateTC)( uint8_t ch, uint8_t pga );
     uint32_t ( *GetRegister )( uint8_t dev, uint8_t reg_no );
+    uint32_t (*GetFactoryGain)( uint8_t ch );
     float (*GetEffectBit)( float sps, ad7124_PGA_gain_et pga );
 } AD7124_st;
 

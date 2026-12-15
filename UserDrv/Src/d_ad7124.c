@@ -32,10 +32,9 @@
 
 #define AD7124_SPI_TIMEOUT				100
 
-#define FCLK_FULL_POWER_KHz				614.4f
-
-#define SINC4_SETTILING_TIMES		4
-#define SINC3_SETTILING_TIMES		3
+#define AD7124_FILTER_TYPE_FAST_SINC4	4
+#define AD7124_FAST_FILTER_FS_50_SPS	20
+#define AD7124_FILTER_OUTPUT_SPS			50
 
 /*****************************************************************************/
 /** DATATYPES ****************************************************************/
@@ -44,10 +43,14 @@
 /*****************************************************************************/
 /** FUNCTION DECLARATIONS ****************************************************/
 /*****************************************************************************/
-static void ad7124_rtd_setting( ad7124_dev_st *pDev, uint8_t AdcPga, uint16_t sps );
-static void ad7124_tc_setting( ad7124_dev_st *pDev, uint16_t sps );
+static void ad7124_rtd_setting( ad7124_dev_st *pDev, uint8_t AdcPga, uint16_t filter_fs );
+static void ad7124_tc_setting( ad7124_dev_st *pDev, uint16_t filter_fs );
 static int32_t get_ad7124_raw_value( uint8_t ch );
 static int32_t get_ad7124_value( uint8_t ch );
+static uint32_t get_ad7124_error( uint8_t ch );
+static void set_active_device_mask( uint8_t mask );
+static uint8_t get_active_device_mask( void );
+static void set_channel_exclusive( uint8_t ch, uint8_t enable );
 static int32_t ad7124_read_register( ad7124_dev_st *pDev, int addr );
 static int32_t ad7124_write_register( ad7124_dev_st *pDev, int addr );
 static int32_t ad7124_no_check_read_register( ad7124_dev_st *pDev, int addr );
@@ -71,6 +74,7 @@ static void ad7124_set_calibfactor( uint8_t ch, uint32_t gain, uint32_t offset )
 static void ad7124_internalCalib_RTD( uint8_t ch, uint8_t pga );
 static void ad7124_internalCalib_TC( uint8_t ch, uint8_t pga );
 static uint32_t get_ad7124_register_value( uint8_t dev, uint8_t reg_no );
+static uint32_t get_factory_gain( uint8_t ch );
 static float get_effective_bit( float sps, ad7124_PGA_gain_et pga );
 /*****************************************************************************/
 /** EXTERNAL VARIABLES *******************************************************/
@@ -205,6 +209,23 @@ static CCMRAM ad7124_reg_st ad7124_regs[ MAX_ADC_DEV ][ AD7124_REG_NO ] =
 
 static AppTimerData_ut timerWaitIexc;
 static AppTimerData_ut timerWaitDrdy;
+static uint8_t acquisition_restart_requested;
+static uint8_t active_device_mask = ( 1u << MAX_ADC_DEV ) - 1u;
+
+/* When not -1, the round-robin in AD7124Task() stays on this within-device
+ * channel index instead of alternating, so the sibling channel on the same
+ * AD7124 gets zero excitation. Used to isolate a single channel during
+ * calibration (see AD7124.SetChannelExclusive). */
+static int8_t exclusive_channel[ MAX_ADC_DEV ] = { -1, -1 };
+
+/* Gain register values read right after the power-on reset, i.e. the factory
+ * trimmed gain before any EEPROM calibration factor is written.  Falls back
+ * to the nominal reset value if the read-back fails. */
+static uint32_t factory_gain[ MAX_ADC_DEV ][ MAX_ADC_CH ] =
+{
+	{ 0x500000, 0x500000 },
+	{ 0x500000, 0x500000 },
+};
 
 static CCMRAM ad7124_dev_st ad7124_dev[ MAX_ADC_DEV ] =
 {
@@ -281,10 +302,15 @@ const AD7124_st AD7124 =
 	.GetSamplePeriod = get_sampling_period,
 	.GetRawValue = get_ad7124_raw_value,
 	.GetValue = get_ad7124_value,
+	.GetError = get_ad7124_error,
+	.SetActiveDeviceMask = set_active_device_mask,
+	.GetActiveDeviceMask = get_active_device_mask,
+	.SetChannelExclusive = set_channel_exclusive,
 	.ApplyCalibData = ad7124_set_calibfactor,
 	.CalibrateRTD = ad7124_internalCalib_RTD,
 	.CalibrateTC = ad7124_internalCalib_TC,
 	.GetRegister = get_ad7124_register_value,
+	.GetFactoryGain = get_factory_gain,
 	.GetEffectBit = get_effective_bit,
 };
 
@@ -310,7 +336,8 @@ static void ad7124_set_calibfactor( uint8_t ch, uint32_t gain, uint32_t offset )
 static float get_effective_bit( float sampling_period, ad7124_PGA_gain_et pga )
 {
 	uint8_t index = 0;
-	uint16_t sps = 1000 / sampling_period * SINC4_SETTILING_TIMES;
+	uint16_t sps = AD7124_FILTER_OUTPUT_SPS;
+	( void )sampling_period;
 
 	for( int i = 0; i < SPS_ITEMS; i++ )
 	{
@@ -355,7 +382,12 @@ static void set_sensor_type( uint8_t ch, sensor_et type )
 
 	if( AD7124.dev[ dev ].type[ ach ] != type )
 	{
+		memset( AD7124.dev[ dev ].mf.buf[ ach ], 0, sizeof( AD7124.dev[ dev ].mf.buf[ ach ] ) );
 		AD7124.dev[ dev ].mf.valid_count[ ach ] = 0;
+		AD7124.dev[ dev ].mf.idx[ ach ] = 0;
+		AD7124.dev[ dev ].Status.aquired = 0;
+		AD7124.dev[ dev ].Status.cycled = 0;
+		acquisition_restart_requested = 1;
 	}
 	AD7124.dev[ dev ].type[ ach ] = type;
 }
@@ -380,7 +412,19 @@ static void set_sampling_period( uint8_t ch, uint16_t sampling_period )
 {
 	if( sampling_period == 0 ) return;
 
-	AD7124.dev[ ch / MAX_ADC_DEV ].SamplePeriod[ ch % MAX_ADC_CH ] = sampling_period;
+	uint8_t dev = ch / MAX_ADC_DEV;
+	uint8_t ach = ch % MAX_ADC_CH;
+
+	if( AD7124.dev[ dev ].SamplePeriod[ ach ] != sampling_period )
+	{
+		memset( AD7124.dev[ dev ].mf.buf[ ach ], 0, sizeof( AD7124.dev[ dev ].mf.buf[ ach ] ) );
+		AD7124.dev[ dev ].mf.valid_count[ ach ] = 0;
+		AD7124.dev[ dev ].mf.idx[ ach ] = 0;
+		AD7124.dev[ dev ].Status.aquired = 0;
+		AD7124.dev[ dev ].Status.cycled = 0;
+		acquisition_restart_requested = 1;
+	}
+	AD7124.dev[ dev ].SamplePeriod[ ach ] = sampling_period;
 }
 
 /******************************************************************************
@@ -434,6 +478,66 @@ static int32_t get_ad7124_value( uint8_t channel )
 	
 	return value;
 }
+
+/******************************************************************************
+ * @brief Return the AD7124 error snapshot captured with the latest sample.
+ *****************************************************************************/
+static uint32_t get_ad7124_error( uint8_t channel )
+{
+	if( channel >= MAX_TEMP_CHANNEL ) return 0xffffffffu;
+
+	return AD7124.dev[ channel / MAX_ADC_CH ].ErrorValue[ channel % MAX_ADC_CH ];
+}
+
+/******************************************************************************
+ * @brief Select ADC devices that may enable channels and RTD excitation.
+ *****************************************************************************/
+static void set_active_device_mask( uint8_t mask )
+{
+	mask &= ( uint8_t )( ( 1u << MAX_ADC_DEV ) - 1u );
+	if( mask == active_device_mask ) return;
+
+	/* First remove every possible conversion and excitation path.  The next
+	 * acquisition cycle will configure only devices selected by mask. */
+	for( int dev = 0; dev < MAX_ADC_DEV; dev++ )
+	{
+		ad7124_dev_st *pDev = &AD7124.dev[ dev ];
+
+		for( int ach = 0; ach < MAX_ADC_CH; ach++ )
+		{
+			pDev->regs[ AD7124_Channel_0 + ach ].value &=
+				~AD7124_CH_MAP_REG_CH_ENABLE;
+			ad7124_write_register( pDev, AD7124_Channel_0 + ach );
+		}
+
+		pDev->regs[ AD7124_IOCon1 ].value = 0;
+		ad7124_write_register( pDev, AD7124_IOCon1 );
+		pDev->Status.aquired = 0;
+		pDev->Status.cycled = 0;
+		memset( &pDev->mf, 0, sizeof( pDev->mf ) );
+	}
+
+	active_device_mask = mask;
+	acquisition_restart_requested = 1;
+}
+
+static uint8_t get_active_device_mask( void )
+{
+	return active_device_mask;
+}
+/******************************************************************************
+ * @brief Restrict the round-robin on ch's AD7124 device to ch alone (enable),
+ *        or restore normal alternation between both channels (disable).
+ *****************************************************************************/
+static void set_channel_exclusive( uint8_t ch, uint8_t enable )
+{
+	if( ch >= MAX_TEMP_CHANNEL ) return;
+
+	uint8_t dev = ch / MAX_ADC_CH;
+	uint8_t ach = ch % MAX_ADC_CH;
+
+	exclusive_channel[ dev ] = enable ? ( int8_t )ach : ( int8_t )-1;
+}
 /******************************************************************************
  * @brief get_ad7124_register_value
  *****************************************************************************/
@@ -445,19 +549,32 @@ static uint32_t get_ad7124_register_value( uint8_t dev, uint8_t reg_no )
 	return ad7124_regs[ dev ][ reg_no ].value;
 }
 /******************************************************************************
+ * @brief Factory gain register value captured after the power-on reset.
+ *****************************************************************************/
+static uint32_t get_factory_gain( uint8_t ch )
+{
+	if( ch >= MAX_TEMP_CHANNEL ) return 0x500000;
+
+	return factory_gain[ ch / MAX_ADC_DEV ][ ch % MAX_ADC_CH ];
+}
+/******************************************************************************
  * @brief
  *
  * @param pDev
  *****************************************************************************/
-static void ad7124_rtd_setting( ad7124_dev_st *pDev, uint8_t AdcPga, uint16_t sps )
+static void ad7124_rtd_setting( ad7124_dev_st *pDev, uint8_t AdcPga, uint16_t filter_fs )
 {
 	int channel;
+	int config_reg;
+	int filter_reg;
 	ad7124_reg_st *regs;
 
 	if( NULL == pDev ) return;
 
 	regs = pDev->regs;
 	channel = pDev->Status.channel;
+	config_reg = AD7124_Config_0 + channel;
+	filter_reg = AD7124_Filter_0 + channel;
 
 	if( channel == 0 )
 	{
@@ -489,26 +606,17 @@ static void ad7124_rtd_setting( ad7124_dev_st *pDev, uint8_t AdcPga, uint16_t sp
 									 | AD7124_CH_MAP_REG_AINM( 7 );
 	ad7124_write_register( pDev, AD7124_Channel_1 );
 
-	regs[ AD7124_Config_0 ].value = AD7124_CFG_REG_PGA( AdcPga )
+	regs[ config_reg ].value = AD7124_CFG_REG_PGA( AdcPga )
 									| AD7124_CFG_REG_REF_BUFP
 									| AD7124_CFG_REG_REF_BUFM
 									| AD7124_CFG_REG_AIN_BUFP
 									| AD7124_CFG_REG_AIN_BUFM
 									| AD7124_CFG_REG_REF_SEL( 0 );
-	ad7124_write_register( pDev, AD7124_Config_0 );
+	ad7124_write_register( pDev, config_reg );
 
-	regs[ AD7124_Config_1 ].value = AD7124_CFG_REG_PGA( AdcPga )
-									| AD7124_CFG_REG_REF_BUFP
-									| AD7124_CFG_REG_REF_BUFM
-									| AD7124_CFG_REG_AIN_BUFP
-									| AD7124_CFG_REG_AIN_BUFM
-									| AD7124_CFG_REG_REF_SEL( 0 );
-	ad7124_write_register( pDev, AD7124_Config_1 );
-
-	regs[ AD7124_Filter_0 ].value = AD7124_FILT_REG_FS( sps );
-	ad7124_write_register( pDev, AD7124_Filter_0 );
-	regs[ AD7124_Filter_1 ].value = AD7124_FILT_REG_FS( sps );
-	ad7124_write_register( pDev, AD7124_Filter_1 );
+	regs[ filter_reg ].value = AD7124_FILT_REG_FILTER( AD7124_FILTER_TYPE_FAST_SINC4 )
+									| AD7124_FILT_REG_FS( filter_fs );
+	ad7124_write_register( pDev, filter_reg );
 }
 
 /******************************************************************************
@@ -516,13 +624,19 @@ static void ad7124_rtd_setting( ad7124_dev_st *pDev, uint8_t AdcPga, uint16_t sp
  *
  * @param pDev
  *****************************************************************************/
-static void ad7124_tc_setting( ad7124_dev_st *pDev, uint16_t sps )
+static void ad7124_tc_setting( ad7124_dev_st *pDev, uint16_t filter_fs )
 {
+	int channel;
+	int config_reg;
+	int filter_reg;
 	ad7124_reg_st *regs;
 
 	if( NULL == pDev ) return;
 
 	regs = pDev->regs;
+	channel = pDev->Status.channel;
+	config_reg = AD7124_Config_0 + channel;
+	filter_reg = AD7124_Filter_0 + channel;
 
 	regs[ AD7124_IOCon1 ].value = 0;					// EXCITAION CURRENT ALL OFF
 	ad7124_write_register( pDev, AD7124_IOCon1 );
@@ -541,28 +655,18 @@ static void ad7124_tc_setting( ad7124_dev_st *pDev, uint16_t sps )
 									 | AD7124_CH_MAP_REG_AINM( 7 );
 	ad7124_write_register( pDev, AD7124_Channel_1 );
 
-	regs[ AD7124_Config_0 ].value = AD7124_CFG_REG_PGA( AD7124_PGA_TC )
+	regs[ config_reg ].value = AD7124_CFG_REG_PGA( AD7124_PGA_TC )
 									| AD7124_CFG_REG_REF_BUFP
 									| AD7124_CFG_REG_REF_BUFM
 									| AD7124_CFG_REG_AIN_BUFP
 									| AD7124_CFG_REG_AIN_BUFM
 									| AD7124_CFG_REG_REF_SEL( 2 )
 									| AD7124_CFG_REG_BIPOLAR;			
-	ad7124_write_register( pDev, AD7124_Config_0 );
+	ad7124_write_register( pDev, config_reg );
 
-	regs[ AD7124_Config_1 ].value = AD7124_CFG_REG_PGA( AD7124_PGA_TC )
-									| AD7124_CFG_REG_REF_BUFP
-									| AD7124_CFG_REG_REF_BUFM
-									| AD7124_CFG_REG_AIN_BUFP
-									| AD7124_CFG_REG_AIN_BUFM
-									| AD7124_CFG_REG_REF_SEL( 2 )
-									| AD7124_CFG_REG_BIPOLAR;
-	ad7124_write_register( pDev, AD7124_Config_1 );
-
-	regs[ AD7124_Filter_0 ].value = AD7124_FILT_REG_FS( sps );
-	ad7124_write_register( pDev, AD7124_Filter_0 );
-	regs[ AD7124_Filter_1 ].value = AD7124_FILT_REG_FS( sps );
-	ad7124_write_register( pDev, AD7124_Filter_1 );
+	regs[ filter_reg ].value = AD7124_FILT_REG_FILTER( AD7124_FILTER_TYPE_FAST_SINC4 )
+									| AD7124_FILT_REG_FS( filter_fs );
+	ad7124_write_register( pDev, filter_reg );
 }
 
 /******************************************************************************
@@ -1150,6 +1254,7 @@ static void ad7124_internalCalib_RTD( uint8_t ch, uint8_t pga )
 	                                    | AD7124_ADC_CTRL_REG_MODE( 0 ) 		 // 0:continuous, 1:single, 2:standby, 3:power-down, 4:idle, 5:offset cal, 6:gain cal
 	                                    | AD7124_ADC_CTRL_REG_CLK_SEL( 0 );
 	ad7124_write_register( pDev, AD7124_ADC_Control );
+	acquisition_restart_requested = 1;
 }
 
 /******************************************************************************
@@ -1260,6 +1365,7 @@ static void ad7124_internalCalib_TC( uint8_t ch, uint8_t pga )
 	                                    | AD7124_ADC_CTRL_REG_MODE( 0 ) 		 // 0:continuous, 1:single, 2:standby, 3:power-down, 4:idle, 5:offset cal, 6:gain cal
 	                                    | AD7124_ADC_CTRL_REG_CLK_SEL( 0 );
 	ad7124_write_register( pDev, AD7124_ADC_Control );
+	acquisition_restart_requested = 1;
 }
 
 /******************************************************************************
@@ -1319,6 +1425,21 @@ static int32_t ad7124_setup( ad7124_dev_st *pDev )
 		}
 	}
 
+	/* Gain registers are not written above, so they still hold the factory
+	 * trimmed reset value here. */
+	if( !( ret < 0 ) )
+	{
+		uint8_t dev = ( uint8_t )( pDev - ad7124_dev );
+
+		for( uint8_t ach = 0; ( dev < MAX_ADC_DEV ) && ( ach < MAX_ADC_CH ); ach++ )
+		{
+			if( ad7124_read_register( pDev, AD7124_Gain_0 + ach ) >= 0 )
+			{
+				factory_gain[ dev ][ ach ] = pDev->regs[ AD7124_Gain_0 + ach ].value;
+			}
+		}
+	}
+
 	return ret;
 }
 
@@ -1353,6 +1474,23 @@ static int32_t median_filter( int32_t *buff, int cnt )
 
 			memcpy( copy_raw, buff, sizeof(int32_t) * cnt );
 			qsort( copy_raw, cnt, sizeof(int32_t), compare_int32 );
+			if( cnt >= 7 )
+			{
+				/* Trim7-2: reject the two lowest and two highest samples,
+				 * then average the middle three. */
+				int64_t sum = ( int64_t )copy_raw[ 2 ]
+					+ copy_raw[ 3 ] + copy_raw[ 4 ];
+				return ( int32_t )( sum / 3 );
+			}
+			if( cnt >= 3 )
+			{
+				int64_t sum = 0;
+				for( int i = 1; i < cnt - 1; i++ )
+				{
+					sum += copy_raw[ i ];
+				}
+				return ( int32_t )( sum / ( cnt - 2 ) );
+			}
 			if( cnt & 1 )  // 홀수 ?
 				res = copy_raw[ cnt >> 1 ]; /*  정렬된 값의 중간값을 반환함.    */
 			else
@@ -1373,16 +1511,15 @@ static int32_t median_filter( int32_t *buff, int cnt )
 void ad7124_sensor_setting( ad7124_dev_st *pDev )
 {
 	uint8_t ch = pDev->Status.channel;
-	uint16_t filter_SPS = pDev->SamplePeriod[ ch ] * FCLK_FULL_POWER_KHz / ( 32 * SINC4_SETTILING_TIMES );
 
 	switch( pDev->type[ ch ] )
 	{
 		default:
 		case SEN_RTD2X:
-			ad7124_rtd_setting( pDev, AD7124_PGA_2X_RTD, filter_SPS );
+			ad7124_rtd_setting( pDev, AD7124_PGA_2X_RTD, AD7124_FAST_FILTER_FS_50_SPS );
 			break;
 		case SEN_RTD:
-			ad7124_rtd_setting( pDev, AD7124_PGA_RTD, filter_SPS );
+			ad7124_rtd_setting( pDev, AD7124_PGA_RTD, AD7124_FAST_FILTER_FS_50_SPS );
 			break;
 		case SEN_TC_K:
 		case SEN_TC_J:
@@ -1390,7 +1527,7 @@ void ad7124_sensor_setting( ad7124_dev_st *pDev )
 		case SEN_TC_S:
 		case SEN_TC_T:
 		case SEN_TC_R:
-			ad7124_tc_setting( pDev, filter_SPS );
+			ad7124_tc_setting( pDev, AD7124_FAST_FILTER_FS_50_SPS );
 			break;
 		case SEN_COMM:
 			return;
@@ -1444,7 +1581,20 @@ void AD7124Task( void )
 		SETUP_ADC_S, CONFIG_ADC_S, TRIGGER_S, WAIT_FOR_DRDY_S, ADC_AQUI_S, ADC_CHANNEL_ENABLE_S, WAIT_IEXC_S
 	} state = SETUP_ADC_S;
 	ad7124_dev_st *pDev0 = &AD7124.dev[ 0 ];
-	ad7124_dev_st *pDev1 = &AD7124.dev[ 1 ];
+
+	if( acquisition_restart_requested )
+	{
+		for( int dev = 0; dev < MAX_ADC_DEV; dev++ )
+		{
+			AD7124.dev[ dev ].Status.aquired = 0;
+			AD7124.dev[ dev ].Status.cycled = 0;
+			memset( &AD7124.dev[ dev ].mf, 0, sizeof( AD7124.dev[ dev ].mf ) );
+		}
+		timeout = 0;
+		state = CONFIG_ADC_S;
+		acquisition_restart_requested = 0;
+	}
+
 	switch( state )
 	{
 		case SETUP_ADC_S:
@@ -1452,13 +1602,27 @@ void AD7124Task( void )
 			state = CONFIG_ADC_S;
 			break;
 		case CONFIG_ADC_S:
-			TICK_UP( pDev0->Status.channel, MAX_ADC_CH );
-			TICK_UP( pDev1->Status.channel, MAX_ADC_CH );
+			if( 0u == active_device_mask )
+			{
+				break;
+			}
 
-			ad7124_sensor_setting( pDev0 );
-			ad7124_sensor_setting( pDev1 );
-			ad7124_enable_channel( pDev0 );
-			ad7124_enable_channel( pDev1 );
+			for( int dev = 0; dev < MAX_ADC_DEV; dev++ )
+			{
+				if( 0u == ( active_device_mask & ( 1u << dev ) ) ) continue;
+
+				ad7124_dev_st *pDev = &AD7124.dev[ dev ];
+				if( exclusive_channel[ dev ] >= 0 )
+				{
+					pDev->Status.channel = ( uint32_t )exclusive_channel[ dev ];
+				}
+				else
+				{
+					TICK_UP( pDev->Status.channel, MAX_ADC_CH );
+				}
+				ad7124_sensor_setting( pDev );
+				ad7124_enable_channel( pDev );
+			}
 
 			state = ADC_CHANNEL_ENABLE_S;
 			break;
@@ -1500,25 +1664,21 @@ void AD7124Task( void )
 			}
 
 #if 1
-			/* Read the value of the Status Register */
-			int32_t ret = ad7124_read_register( pDev0, AD7124_Status );
-			if( ret < 0 ) return;
-			ret = ad7124_read_register( pDev1, AD7124_Status );
-			if( ret < 0 ) return;
+			/* Read and evaluate only devices selected for this acquisition. */
+			bool all_ready = true;
+			for( int dev = 0; dev < MAX_ADC_DEV; dev++ )
+			{
+				if( 0u == ( active_device_mask & ( 1u << dev ) ) ) continue;
 
-//			ad7124_read_register( pDev0, AD7124_Error );
-//			ad7124_read_register( pDev1, AD7124_Error );
-//			if( pDev0->regs[ AD7124_Status ].value & AD7124_STATUS_REG_ERROR_FLAG )
-//			{
-//			}
-//			if( pDev1->regs[ AD7124_Status ].value & AD7124_STATUS_REG_ERROR_FLAG )
-//			{
-//			}
-
-			/* Check the RDY bit in the Status Register */
-			int32_t dev0_drdy = pDev0->regs[ AD7124_Status ].value & AD7124_STATUS_REG_RDY;
-			int32_t dev1_drdy = pDev1->regs[ AD7124_Status ].value & AD7124_STATUS_REG_RDY;
-			if( dev0_drdy == 0 && dev1_drdy == 0 )
+				ad7124_dev_st *pDev = &AD7124.dev[ dev ];
+				int32_t ret = ad7124_read_register( pDev, AD7124_Status );
+				if( ret < 0 ) return;
+				if( pDev->regs[ AD7124_Status ].value & AD7124_STATUS_REG_RDY )
+				{
+					all_ready = false;
+				}
+			}
+			if( all_ready )
 #else
 			if( DIO.Read( ADC_MISO ) == false )
 #endif
@@ -1528,36 +1688,58 @@ void AD7124Task( void )
 			break;
 
 		case ADC_AQUI_S:
-			ad7124_read_data( pDev0, &pDev0->RawValue[ pDev0->Status.channel ] );
-			ad7124_read_data( pDev1, &pDev1->RawValue[ pDev1->Status.channel ] );
-
-			ad7124_disable_channel( pDev0 );
-			ad7124_disable_channel( pDev1 );
-
 			for( int dev = 0; dev < MAX_ADC_DEV; dev++ )
 			{
+				if( 0u == ( active_device_mask & ( 1u << dev ) ) ) continue;
+
 				ad7124_dev_st *pDev = &AD7124.dev[ dev ];
 				uint8_t ach = pDev->Status.channel;
-				int32_t new_raw = pDev->RawValue[ ach ];
 
-				if( pDev->mf.valid_count[ ach ] < MEDIAN_FILTER_SZ )
+				ad7124_read_data( pDev, &pDev->RawValue[ ach ] );
+				if( pDev->regs[ AD7124_Status ].value & AD7124_STATUS_REG_ERROR_FLAG )
 				{
-					for( int i = 0; i < MEDIAN_FILTER_SZ; i++ )
-						pDev->mf.buf[ ach ][ i ] = new_raw;
-					pDev->mf.valid_count[ ach ] = MEDIAN_FILTER_SZ;
+					ad7124_read_register( pDev, AD7124_Error );
+					pDev->ErrorValue[ ach ] =
+						( uint32_t )pDev->regs[ AD7124_Error ].value;
 				}
 				else
 				{
-					pDev->mf.buf[ ach ][ pDev->mf.idx ] = new_raw;
+					pDev->ErrorValue[ ach ] = 0;
 				}
-				pDev->Value[ ach ] = median_filter( pDev->mf.buf[ ach ], MEDIAN_FILTER_SZ );
+			}
 
-				pDev->Status.aquired = 1;
+			for( int dev = 0; dev < MAX_ADC_DEV; dev++ )
+			{
+				if( 0u == ( active_device_mask & ( 1u << dev ) ) ) continue;
 
-				if( pDev->Status.channel == MAX_ADC_CH - 1 )
+				ad7124_dev_st *pDev = &AD7124.dev[ dev ];
+				uint8_t ach = pDev->Status.channel;
+				int32_t new_raw = pDev->RawValue[ ach ];
+				ad7124_disable_channel( pDev );
+				uint8_t filter_size =
+					( ( SEN_RTD == pDev->type[ ach ] ) || ( SEN_RTD2X == pDev->type[ ach ] ) )
+					? MEDIAN_FILTER_SZ : TC_MEDIAN_FILTER_SZ;
+
+				if( pDev->mf.valid_count[ ach ] < filter_size )
 				{
-					pDev->Status.cycled = 1;
-					TICK_UP( pDev->mf.idx, MEDIAN_FILTER_SZ );
+					pDev->mf.buf[ ach ][ pDev->mf.valid_count[ ach ] ] = new_raw;
+					pDev->mf.valid_count[ ach ]++;
+				}
+				else
+				{
+					pDev->mf.buf[ ach ][ pDev->mf.idx[ ach ] ] = new_raw;
+					TICK_UP( pDev->mf.idx[ ach ], filter_size );
+				}
+
+				if( pDev->mf.valid_count[ ach ] >= filter_size )
+				{
+					pDev->Value[ ach ] = median_filter( pDev->mf.buf[ ach ], filter_size );
+					pDev->Status.aquired = 1;
+
+					if( pDev->Status.channel == MAX_ADC_CH - 1 )
+					{
+						pDev->Status.cycled = 1;
+					}
 				}
 			}
 

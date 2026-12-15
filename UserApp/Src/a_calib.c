@@ -22,12 +22,8 @@
 /** MACRO DEFINITIONS ********************************************************/
 /*****************************************************************************/
 
-#define CALIB_AVG_FILTER_SIZE	 				10
+#define CALIB_AVG_FILTER_SIZE	 				100UL
 #define CALIB_FILTER_SETTLING_SAMPLES			5
-#define CALIB_FILTER_MIN_VALID_SAMPLES			6
-#define CALIB_FILTER_MAD_SCALE					1.4826f
-#define CALIB_FILTER_OUTLIER_SIGMA				3.0f
-#define CALIB_FILTER_SIGMA_FLOOR_RAW			1.0f
 #define	CALIB_COMPELETED_STATUS					0xAAAA				// 캘리브레이션 완료 상태 변수
 #define CALIB_COMPELETED_bp						0xffff
 #define SLOPE_SECTION							2
@@ -58,17 +54,21 @@ typedef struct EEPR_read_Struct
 	EEPR_Ad7124_st AD7124;
 } EEPR_read_st;
 
-#if 1 /* MAD filter using unfiltered ADC raw data */
+#if 1 /* RTD: streamed RAW capture, TC: seven-sample trimmed mean */
 typedef struct Avgfilter_buffer_struct
 {
 	uint8_t settling_count;
-	uint8_t sample_count;
-	uint8_t valid_count;
-	int32_t median;
-	int32_t mad;
-	float robust_sigma;
+	uint32_t sample_count;
+	uint32_t valid_count;
+	uint32_t capture_count;
 	int32_t peak_to_peak;
-	int32_t buffer[ CALIB_AVG_FILTER_SIZE ];
+	uint32_t capture_start_tick;
+	uint32_t last_generation;
+	uint8_t generation_valid;
+	int32_t minimum;
+	int32_t maximum;
+	int64_t sum;
+	int32_t samples[ CALIB_AVG_FILTER_SIZE ];
 } Avgfilter_buffer_st;
 #elif 0 /* Legacy continuous median(3) result average */
 typedef struct Avgfilter_buffer_struct
@@ -114,10 +114,13 @@ static uint8_t calib_get_channel_done_mask( void );
 static const char* rtd_Str[ CALIB_RTD_SECTION + 1 ] =
 {
 	" 18.52Ω",
+	" 60.26Ω",
 	"100.00Ω",
-	"220.00Ω",
-	"280.00Ω",
-	"390.48Ω",
+	"138.51Ω",
+	"175.86Ω",
+	"219.15Ω",
+	"280.98Ω",
+	"360.64Ω",
 };
 
 static const char* tc_Str[ CALIB_TC_SECTION + 1 ] =
@@ -129,10 +132,13 @@ static const char* tc_Str[ CALIB_TC_SECTION + 1 ] =
 
 static const float Rtd_Slope[ CALIB_RTD_SECTION ][ SLOPE_SECTION ] =
 {
-	{    18.52f, 	100.00f	},
-	{	100.00f,	220.00f	},
-	{	220.00f,	280.00f	},
-	{	280.00f,    390.48f},
+	{	18.52f,	60.26f	},
+	{	60.26f,	100.00f	},
+	{	100.00f,	138.51f	},
+	{	138.51f,	175.86f	},
+	{	175.86f,	219.15f	},
+	{	219.15f,	280.98f	},
+	{	280.98f,	360.64f	},
 };
 
 static const float TC_Slope[ CALIB_TC_SECTION ][ SLOPE_SECTION ] =
@@ -144,22 +150,40 @@ static const float TC_Slope[ CALIB_TC_SECTION ][ SLOPE_SECTION ] =
 static const uint16_t RTD_2X_EEPRAdd[ CALIB_RTD_2X_SECTION ][ MAX_TEMP_CHANNEL ][ EEPR_NUM_1SECTION ] = 
 {
 	{
-		{	EEPR_ADDR_2X_CH1_R1_OFFSET,	EEPR_ADDR_2X_CH1_R1_GAIN,	EEPR_ADDR_2X_CH1_R1_BD,	EEPR_ADDR_2X_CH1_R1_STATUS },		
+		{	EEPR_ADDR_2X_CH1_R1_OFFSET,	EEPR_ADDR_2X_CH1_R1_GAIN,	EEPR_ADDR_2X_CH1_R1_BD,	EEPR_ADDR_2X_CH1_R1_STATUS },
 		{	EEPR_ADDR_2X_CH2_R1_OFFSET,	EEPR_ADDR_2X_CH2_R1_GAIN,	EEPR_ADDR_2X_CH2_R1_BD,	EEPR_ADDR_2X_CH2_R1_STATUS },
 		{	EEPR_ADDR_2X_CH3_R1_OFFSET,	EEPR_ADDR_2X_CH3_R1_GAIN,	EEPR_ADDR_2X_CH3_R1_BD,	EEPR_ADDR_2X_CH3_R1_STATUS },
 		{	EEPR_ADDR_2X_CH4_R1_OFFSET,	EEPR_ADDR_2X_CH4_R1_GAIN,	EEPR_ADDR_2X_CH4_R1_BD,	EEPR_ADDR_2X_CH4_R1_STATUS },
 	},
 	{
-		{	EEPR_ADDR_2X_CH1_R2_OFFSET,	EEPR_ADDR_2X_CH1_R2_GAIN,	EEPR_ADDR_2X_CH1_R2_BD,	EEPR_ADDR_2X_CH1_R2_STATUS	},
-		{	EEPR_ADDR_2X_CH2_R2_OFFSET,	EEPR_ADDR_2X_CH2_R2_GAIN,	EEPR_ADDR_2X_CH2_R2_BD,	EEPR_ADDR_2X_CH2_R2_STATUS	},
-		{	EEPR_ADDR_2X_CH3_R2_OFFSET,	EEPR_ADDR_2X_CH3_R2_GAIN,	EEPR_ADDR_2X_CH3_R2_BD,	EEPR_ADDR_2X_CH3_R2_STATUS	},
-		{	EEPR_ADDR_2X_CH4_R2_OFFSET,	EEPR_ADDR_2X_CH4_R2_GAIN,	EEPR_ADDR_2X_CH4_R2_BD,	EEPR_ADDR_2X_CH4_R2_STATUS	},
+		{	EEPR_ADDR_2X_CH1_R2_OFFSET,	EEPR_ADDR_2X_CH1_R2_GAIN,	EEPR_ADDR_2X_CH1_R2_BD,	EEPR_ADDR_2X_CH1_R2_STATUS },
+		{	EEPR_ADDR_2X_CH2_R2_OFFSET,	EEPR_ADDR_2X_CH2_R2_GAIN,	EEPR_ADDR_2X_CH2_R2_BD,	EEPR_ADDR_2X_CH2_R2_STATUS },
+		{	EEPR_ADDR_2X_CH3_R2_OFFSET,	EEPR_ADDR_2X_CH3_R2_GAIN,	EEPR_ADDR_2X_CH3_R2_BD,	EEPR_ADDR_2X_CH3_R2_STATUS },
+		{	EEPR_ADDR_2X_CH4_R2_OFFSET,	EEPR_ADDR_2X_CH4_R2_GAIN,	EEPR_ADDR_2X_CH4_R2_BD,	EEPR_ADDR_2X_CH4_R2_STATUS },
 	},
 	{
-		{	EEPR_ADDR_2X_CH1_R3_OFFSET,	EEPR_ADDR_2X_CH1_R3_GAIN,	EEPR_ADDR_2X_CH1_R3_BD,	EEPR_ADDR_2X_CH1_R3_STATUS	},
-		{	EEPR_ADDR_2X_CH2_R3_OFFSET,	EEPR_ADDR_2X_CH2_R3_GAIN,	EEPR_ADDR_2X_CH2_R3_BD,	EEPR_ADDR_2X_CH2_R3_STATUS	},
-		{	EEPR_ADDR_2X_CH3_R3_OFFSET,	EEPR_ADDR_2X_CH3_R3_GAIN,	EEPR_ADDR_2X_CH3_R3_BD,	EEPR_ADDR_2X_CH3_R3_STATUS	},
-		{	EEPR_ADDR_2X_CH4_R3_OFFSET,	EEPR_ADDR_2X_CH4_R3_GAIN,	EEPR_ADDR_2X_CH4_R3_BD,	EEPR_ADDR_2X_CH4_R3_STATUS	},
+		{	EEPR_ADDR_2X_CH1_R3_OFFSET,	EEPR_ADDR_2X_CH1_R3_GAIN,	EEPR_ADDR_2X_CH1_R3_BD,	EEPR_ADDR_2X_CH1_R3_STATUS },
+		{	EEPR_ADDR_2X_CH2_R3_OFFSET,	EEPR_ADDR_2X_CH2_R3_GAIN,	EEPR_ADDR_2X_CH2_R3_BD,	EEPR_ADDR_2X_CH2_R3_STATUS },
+		{	EEPR_ADDR_2X_CH3_R3_OFFSET,	EEPR_ADDR_2X_CH3_R3_GAIN,	EEPR_ADDR_2X_CH3_R3_BD,	EEPR_ADDR_2X_CH3_R3_STATUS },
+		{	EEPR_ADDR_2X_CH4_R3_OFFSET,	EEPR_ADDR_2X_CH4_R3_GAIN,	EEPR_ADDR_2X_CH4_R3_BD,	EEPR_ADDR_2X_CH4_R3_STATUS },
+	},
+	{
+		{	EEPR_ADDR_2X_CH1_R4_OFFSET,	EEPR_ADDR_2X_CH1_R4_GAIN,	EEPR_ADDR_2X_CH1_R4_BD,	EEPR_ADDR_2X_CH1_R4_STATUS },
+		{	EEPR_ADDR_2X_CH2_R4_OFFSET,	EEPR_ADDR_2X_CH2_R4_GAIN,	EEPR_ADDR_2X_CH2_R4_BD,	EEPR_ADDR_2X_CH2_R4_STATUS },
+		{	EEPR_ADDR_2X_CH3_R4_OFFSET,	EEPR_ADDR_2X_CH3_R4_GAIN,	EEPR_ADDR_2X_CH3_R4_BD,	EEPR_ADDR_2X_CH3_R4_STATUS },
+		{	EEPR_ADDR_2X_CH4_R4_OFFSET,	EEPR_ADDR_2X_CH4_R4_GAIN,	EEPR_ADDR_2X_CH4_R4_BD,	EEPR_ADDR_2X_CH4_R4_STATUS },
+	},
+	{
+		{	EEPR_ADDR_2X_CH1_R5_OFFSET,	EEPR_ADDR_2X_CH1_R5_GAIN,	EEPR_ADDR_2X_CH1_R5_BD,	EEPR_ADDR_2X_CH1_R5_STATUS },
+		{	EEPR_ADDR_2X_CH2_R5_OFFSET,	EEPR_ADDR_2X_CH2_R5_GAIN,	EEPR_ADDR_2X_CH2_R5_BD,	EEPR_ADDR_2X_CH2_R5_STATUS },
+		{	EEPR_ADDR_2X_CH3_R5_OFFSET,	EEPR_ADDR_2X_CH3_R5_GAIN,	EEPR_ADDR_2X_CH3_R5_BD,	EEPR_ADDR_2X_CH3_R5_STATUS },
+		{	EEPR_ADDR_2X_CH4_R5_OFFSET,	EEPR_ADDR_2X_CH4_R5_GAIN,	EEPR_ADDR_2X_CH4_R5_BD,	EEPR_ADDR_2X_CH4_R5_STATUS },
+	},
+	{
+		{	EEPR_ADDR_2X_CH1_R6_OFFSET,	EEPR_ADDR_2X_CH1_R6_GAIN,	EEPR_ADDR_2X_CH1_R6_BD,	EEPR_ADDR_2X_CH1_R6_STATUS },
+		{	EEPR_ADDR_2X_CH2_R6_OFFSET,	EEPR_ADDR_2X_CH2_R6_GAIN,	EEPR_ADDR_2X_CH2_R6_BD,	EEPR_ADDR_2X_CH2_R6_STATUS },
+		{	EEPR_ADDR_2X_CH3_R6_OFFSET,	EEPR_ADDR_2X_CH3_R6_GAIN,	EEPR_ADDR_2X_CH3_R6_BD,	EEPR_ADDR_2X_CH3_R6_STATUS },
+		{	EEPR_ADDR_2X_CH4_R6_OFFSET,	EEPR_ADDR_2X_CH4_R6_GAIN,	EEPR_ADDR_2X_CH4_R6_BD,	EEPR_ADDR_2X_CH4_R6_STATUS },
 	},
 };
 
@@ -186,8 +210,26 @@ static const uint16_t RTD_EEPRAdd[ CALIB_RTD_SECTION ][ MAX_TEMP_CHANNEL ][ EEPR
 	{
 		{	EEPR_ADDR_CH1_R4_OFFSET,	EEPR_ADDR_CH1_R4_GAIN,	EEPR_ADDR_CH1_R4_BD,	EEPR_ADDR_CH1_R4_STATUS	},
 		{	EEPR_ADDR_CH2_R4_OFFSET,	EEPR_ADDR_CH2_R4_GAIN,	EEPR_ADDR_CH2_R4_BD,	EEPR_ADDR_CH2_R4_STATUS	},
-		{	EEPR_ADDR_CH3_R4_OFFSET,	EEPR_ADDR_CH3_R4_GAIN,	EEPR_ADDR_CH3_R4_BD,	EEPR_ADDR_CH3_R4_STATUS	},		
+		{	EEPR_ADDR_CH3_R4_OFFSET,	EEPR_ADDR_CH3_R4_GAIN,	EEPR_ADDR_CH3_R4_BD,	EEPR_ADDR_CH3_R4_STATUS	},
 		{	EEPR_ADDR_CH4_R4_OFFSET,	EEPR_ADDR_CH4_R4_GAIN,	EEPR_ADDR_CH4_R4_BD,	EEPR_ADDR_CH4_R4_STATUS	},
+	},
+	{
+		{	EEPR_ADDR_CH1_R5_OFFSET,	EEPR_ADDR_CH1_R5_GAIN,	EEPR_ADDR_CH1_R5_BD,	EEPR_ADDR_CH1_R5_STATUS	},
+		{	EEPR_ADDR_CH2_R5_OFFSET,	EEPR_ADDR_CH2_R5_GAIN,	EEPR_ADDR_CH2_R5_BD,	EEPR_ADDR_CH2_R5_STATUS	},
+		{	EEPR_ADDR_CH3_R5_OFFSET,	EEPR_ADDR_CH3_R5_GAIN,	EEPR_ADDR_CH3_R5_BD,	EEPR_ADDR_CH3_R5_STATUS	},
+		{	EEPR_ADDR_CH4_R5_OFFSET,	EEPR_ADDR_CH4_R5_GAIN,	EEPR_ADDR_CH4_R5_BD,	EEPR_ADDR_CH4_R5_STATUS	},
+	},
+	{
+		{	EEPR_ADDR_CH1_R6_OFFSET,	EEPR_ADDR_CH1_R6_GAIN,	EEPR_ADDR_CH1_R6_BD,	EEPR_ADDR_CH1_R6_STATUS	},
+		{	EEPR_ADDR_CH2_R6_OFFSET,	EEPR_ADDR_CH2_R6_GAIN,	EEPR_ADDR_CH2_R6_BD,	EEPR_ADDR_CH2_R6_STATUS	},
+		{	EEPR_ADDR_CH3_R6_OFFSET,	EEPR_ADDR_CH3_R6_GAIN,	EEPR_ADDR_CH3_R6_BD,	EEPR_ADDR_CH3_R6_STATUS	},
+		{	EEPR_ADDR_CH4_R6_OFFSET,	EEPR_ADDR_CH4_R6_GAIN,	EEPR_ADDR_CH4_R6_BD,	EEPR_ADDR_CH4_R6_STATUS	},
+	},
+	{
+		{	EEPR_ADDR_CH1_R7_OFFSET,	EEPR_ADDR_CH1_R7_GAIN,	EEPR_ADDR_CH1_R7_BD,	EEPR_ADDR_CH1_R7_STATUS	},
+		{	EEPR_ADDR_CH2_R7_OFFSET,	EEPR_ADDR_CH2_R7_GAIN,	EEPR_ADDR_CH2_R7_BD,	EEPR_ADDR_CH2_R7_STATUS	},
+		{	EEPR_ADDR_CH3_R7_OFFSET,	EEPR_ADDR_CH3_R7_GAIN,	EEPR_ADDR_CH3_R7_BD,	EEPR_ADDR_CH3_R7_STATUS	},
+		{	EEPR_ADDR_CH4_R7_OFFSET,	EEPR_ADDR_CH4_R7_GAIN,	EEPR_ADDR_CH4_R7_BD,	EEPR_ADDR_CH4_R7_STATUS	},
 	},
 };
 
@@ -259,9 +301,16 @@ static uint8_t calib_tc_point_mask[ MAX_TEMP_CHANNEL ];
 #define RTD_LOW_POINT_TOLERANCE_PCT	0.02f		// ±2 % for the 18.52 ohm point
 #define TC_FULLSCALE_MV			52.00f		// TC full-scale for 0 mV point tolerance
 
+/* Max allowed disagreement between two independent 100-sample captures of the
+ * same point. Clean repeat captures agree within ~0.005 ohm / ~0.005 mV; this
+ * is set well above that noise floor but well below the size of a real
+ * capture-window glitch (observed 0.16-8 ohm in the field). */
+#define CALIB_POINT_VERIFY_TOL_OHM	0.03f
+#define CALIB_POINT_VERIFY_TOL_MV	0.03f
+
 static const float RTD_nominal[ CALIB_RTD_SECTION + 1 ] =
 {
-	18.52f, 100.00f, 220.00f, 280.00f, 390.48f,
+	18.52f, 60.26f, 100.00f, 138.51f, 175.86f, 219.15f, 280.98f, 360.64f,
 };
 
 static const float TC_nominal[ CALIB_TC_SECTION + 1 ] =
@@ -416,109 +465,172 @@ static float get_convert_data( sensor_et type, uint32_t data )
 	}
 }
 
-#if 1 /* MAD filter using unfiltered ADC raw data */
+#if 1 /* RTD: 100-sample MAD, TC: seven-sample trimmed mean */
 /******************************************************************************
- * @brief Sort a small int32 array in ascending order.
+ * @brief Emit an AD7124 register snapshot at selected RAW capture points.
  *****************************************************************************/
-static void sort_int32( int32_t *data, uint8_t count )
+static void emit_adc_snapshot( sensor_et type, uint32_t sample, uint32_t generation )
 {
-	for( uint8_t i = 1; i < count; i++ )
-	{
-		int32_t value = data[ i ];
-		int8_t j = ( int8_t )i - 1;
+	uint8_t ch = Calib.status.ch;
+	uint8_t dev = ch / MAX_ADC_DEV;
+	uint8_t ach = ch % MAX_ADC_CH;
+	uint32_t config = AD7124.GetRegister( dev, AD7124_Config_0 + ach );
+	const char *type_name = ( SEN_RTD2X == type ) ? "RTD2X" : "RTD";
+	const char *point = ( 0U == sample ) ? "START"
+		: ( ( CALIB_AVG_FILTER_SIZE / 2U ) == sample ) ? "MID" : "END";
+	float reference = RTD_nominal[ Calib.status.conv_idx ];
 
-		while( ( j >= 0 ) && ( data[ j ] > value ) )
+	TestFunc.Emit(
+		"!CAL ADC TYPE=%s CH=%u IDX=%u POINT=%s SAMPLE=%lu GEN=%lu REF=%.3f "
+		"DEV=%u ACH=%u PGA=%lu CHREG=0x%04lX CONFIG=0x%04lX "
+		"FILTER=0x%06lX IOCON1=0x%06lX OFFSET=0x%06lX "
+		"GAIN=0x%06lX ERROR=0x%06lX\n",
+		type_name,
+		ch,
+		Calib.status.conv_idx,
+		point,
+		( unsigned long )sample,
+		( unsigned long )generation,
+		reference,
+		dev,
+		ach,
+		( unsigned long )( 1UL << ( config & 0x07U ) ),
+		( unsigned long )AD7124.GetRegister( dev, AD7124_Channel_0 + ach ),
+		( unsigned long )config,
+		( unsigned long )AD7124.GetRegister( dev, AD7124_Filter_0 + ach ),
+		( unsigned long )AD7124.GetRegister( dev, AD7124_IOCon1 ),
+		( unsigned long )AD7124.GetRegister( dev, AD7124_Offset_0 + ach ),
+		( unsigned long )AD7124.GetRegister( dev, AD7124_Gain_0 + ach ),
+		( unsigned long )AD7124.GetRegister( dev, AD7124_Error ) );
+}
+
+/******************************************************************************
+ * @brief Sort signed ADC values in ascending order.
+ *****************************************************************************/
+static void sort_adc_values( int32_t *values, uint32_t count )
+{
+	for( uint32_t i = 1; i < count; i++ )
+	{
+		int32_t value = values[ i ];
+		uint32_t j = i;
+		while( ( j > 0U ) && ( values[ j - 1U ] > value ) )
 		{
-			data[ j + 1 ] = data[ j ];
+			values[ j ] = values[ j - 1U ];
 			j--;
 		}
-		data[ j + 1 ] = value;
+		values[ j ] = value;
 	}
 }
 
 /******************************************************************************
- * @brief Return the median of an already sorted array.
+ * @brief RTD, RTD2X and TC use 100-sample MAD rejection and mean.
  *****************************************************************************/
-static int32_t median_of_sorted( const int32_t *data, uint8_t count )
+static uint8_t filter_adc_value( sensor_et type, int32_t input, Avgfilter_buffer_st *data, int32_t *filtered )
 {
-	if( count & 1U )
+	uint32_t target_count = CALIB_AVG_FILTER_SIZE;
+	uint32_t generation = Temp.GetSampleGeneration( Calib.status.ch );
+
+	/* Count only a newly completed ADC conversion. */
+	if( data->generation_valid && ( generation == data->last_generation ) )
 	{
-		return data[ count / 2U ];
+		return 0;
 	}
+	data->last_generation = generation;
+	data->generation_valid = 1;
 
-	return ( int32_t )( ( ( int64_t )data[ count / 2U - 1U ] + data[ count / 2U ] ) / 2 );
-}
-
-/******************************************************************************
- * @brief Collect raw samples and calculate a MAD-filtered inlier average.
- *****************************************************************************/
-static uint8_t filter_adc_value( int32_t input, Avgfilter_buffer_st *data, int32_t *filtered )
-{
 	if( data->settling_count < CALIB_FILTER_SETTLING_SAMPLES )
 	{
 		data->settling_count++;
 		return 0;
 	}
 
-	data->buffer[ data->sample_count++ ] = input;
-	if( data->sample_count < CALIB_AVG_FILTER_SIZE )
+	if( 0 == data->sample_count )
 	{
-		return 0;
+		data->capture_start_tick = HAL_GetTick();
+		data->minimum = input;
+		data->maximum = input;
+		data->sum = 0;
 	}
 
-	int32_t sorted[ CALIB_AVG_FILTER_SIZE ];
-	int32_t deviation[ CALIB_AVG_FILTER_SIZE ];
-	memcpy( sorted, data->buffer, sizeof( sorted ) );
-	sort_int32( sorted, CALIB_AVG_FILTER_SIZE );
-	data->median = median_of_sorted( sorted, CALIB_AVG_FILTER_SIZE );
+	data->sum += input;
+	data->samples[ data->sample_count ] = input;
+	if( input < data->minimum ) data->minimum = input;
+	if( input > data->maximum ) data->maximum = input;
 
-	for( uint8_t i = 0; i < CALIB_AVG_FILTER_SIZE; i++ )
+	if( ( ( SEN_RTD == type ) || ( SEN_RTD2X == type ) ) && Calib.status.raw_diag_on )
 	{
-		int32_t delta = data->buffer[ i ] - data->median;
-		deviation[ i ] = ( delta < 0 ) ? -delta : delta;
-	}
-	sort_int32( deviation, CALIB_AVG_FILTER_SIZE );
-	data->mad = median_of_sorted( deviation, CALIB_AVG_FILTER_SIZE );
-	data->robust_sigma = CALIB_FILTER_MAD_SCALE * data->mad;
-	if( data->robust_sigma < CALIB_FILTER_SIGMA_FLOOR_RAW )
-	{
-		data->robust_sigma = CALIB_FILTER_SIGMA_FLOOR_RAW;
-	}
+		const char *type_name = ( SEN_RTD2X == type ) ? "RTD2X" : "RTD";
+		float resistance = get_convert_data( type, ( uint32_t )input );
+		float temperature = Temp.ConvResToRTDTemp( resistance );
 
-	float threshold = CALIB_FILTER_OUTLIER_SIGMA * data->robust_sigma;
-	int64_t sum = 0;
-	int32_t minimum = 0;
-	int32_t maximum = 0;
-	data->valid_count = 0;
-
-	for( uint8_t i = 0; i < CALIB_AVG_FILTER_SIZE; i++ )
-	{
-		if( fabsf( ( float )( data->buffer[ i ] - data->median ) ) <= threshold )
+		if( ( 0U == data->sample_count )
+			|| ( ( target_count / 2U ) == data->sample_count )
+			|| ( ( target_count - 1U ) == data->sample_count ) )
 		{
-			int32_t value = data->buffer[ i ];
-			if( 0 == data->valid_count )
-			{
-				minimum = value;
-				maximum = value;
-			}
-			else
-			{
-				if( value < minimum ) minimum = value;
-				if( value > maximum ) maximum = value;
-			}
-			sum += value;
-			data->valid_count++;
+			emit_adc_snapshot( type, data->sample_count, generation );
 		}
+
+		TestFunc.Emit(
+			"!CAL RAW TYPE=%s CH=%u IDX=%u SAMPLE=%lu GEN=%lu ELAPSED_MS=%lu RAW=%ld RES=%.6f TEMP=%.3f\n",
+			type_name,
+			Calib.status.ch,
+			Calib.status.conv_idx,
+			( unsigned long )data->sample_count,
+			( unsigned long )generation,
+			( unsigned long )( HAL_GetTick() - data->capture_start_tick ),
+			( long )input,
+			resistance,
+			temperature );
 	}
 
-	data->peak_to_peak = maximum - minimum;
-	data->sample_count = 0;
-	if( data->valid_count < CALIB_FILTER_MIN_VALID_SAMPLES )
+	data->sample_count++;
+	if( data->sample_count < target_count )
 	{
 		return 0;
 	}
 
-	*filtered = ( int32_t )( sum / data->valid_count );
+	data->capture_count = target_count;
+	data->peak_to_peak = data->maximum - data->minimum;
+
+	{
+		int32_t sorted[ CALIB_AVG_FILTER_SIZE ];
+		int32_t deviations[ CALIB_AVG_FILTER_SIZE ];
+		int32_t median;
+		int32_t mad;
+		int64_t valid_sum = 0;
+
+		memcpy( sorted, data->samples, sizeof( sorted ) );
+		sort_adc_values( sorted, CALIB_AVG_FILTER_SIZE );
+		median = ( int32_t )( ( ( int64_t )sorted[ 49 ] + sorted[ 50 ] ) / 2 );
+
+		for( uint32_t i = 0; i < CALIB_AVG_FILTER_SIZE; i++ )
+		{
+			int64_t deviation = ( int64_t )data->samples[ i ] - median;
+			if( deviation < 0 ) deviation = -deviation;
+			deviations[ i ] = ( int32_t )deviation;
+		}
+		sort_adc_values( deviations, CALIB_AVG_FILTER_SIZE );
+		mad = ( int32_t )( ( ( int64_t )deviations[ 49 ] + deviations[ 50 ] ) / 2 );
+
+		data->valid_count = 0;
+		for( uint32_t i = 0; i < CALIB_AVG_FILTER_SIZE; i++ )
+		{
+			int64_t deviation = ( int64_t )data->samples[ i ] - median;
+			if( deviation < 0 ) deviation = -deviation;
+			/* Modified z-score <= 3.5: deviation <= 3.5 * 1.4826 * MAD. */
+			if( ( mad == 0 ) ? ( deviation == 0 ) : ( deviation * 10000 <= ( int64_t )mad * 51891 ) )
+			{
+				valid_sum += data->samples[ i ];
+				data->valid_count++;
+			}
+		}
+
+		/* The median itself is always retained, but keep a defensive fallback. */
+		*filtered = ( data->valid_count > 0U )
+			? ( int32_t )( valid_sum / data->valid_count ) : median;
+	}
+
+	data->sample_count = 0;
 	return 1;
 }
 
@@ -700,9 +812,9 @@ static uint8_t wait_avg_filter( sensor_et type, int32_t rawValue, Avgfilter_buff
 
 	if( Calib.status.vaild_raw_value )
 	{
-#if 1 /* MAD filter using unfiltered ADC raw data */
+#if 1 /* RTD 100-sample MAD and TC trimmed mean */
 		int32_t filtered;
-		if( filter_adc_value( rawValue, avg_buf, &filtered ) )
+		if( filter_adc_value( type, rawValue, avg_buf, &filtered ) )
 		{
 			pData->ADCraw = filtered;
 			pData->Convert = get_convert_data( type, pData->ADCraw );
@@ -742,6 +854,7 @@ static uint8_t calibration_task( sensor_et type, uint8_t ch, char cmd )
 		stage = CALIB_INIT;
 		idx = 0;
 		Calib.status.conv_ready = 0;
+		AD7124.SetChannelExclusive( ch, 0 );
 		return 1;
 	}
 
@@ -758,6 +871,10 @@ static uint8_t calibration_task( sensor_et type, uint8_t ch, char cmd )
 			tprintf( VT100_CURSOR_POS_RESTORE "%.3f", get_convert_data( type, AD7124.GetValue( ch ) ) );
 			if( cmd == 0x0D )
 			{
+				/* Keep the sibling channel on this AD7124 unexcited for the
+				 * whole session (cleared at CALIB_COMPLETE/abort below), same
+				 * as the CAL POINT path in calib_measure_point(). */
+				AD7124.SetChannelExclusive( ch, 1 );
 				ad7124_calib( ch, type, idx );
 				if( type == SEN_RTD )	stage = CONV_RTD;
 				else					stage = CONV_TC;
@@ -800,6 +917,7 @@ static uint8_t calibration_task( sensor_et type, uint8_t ch, char cmd )
 			tprintf( VT100_CURSOR_POS_RESTORE "%.3f [2X측정중]", get_convert_data( SEN_RTD2X, AD7124.GetValue( ch ) ) );
 			if( wait_avg_filter( SEN_RTD2X, get_calibration_adc_value( ch ), &avg_buf, &calc_data[ ch ].RTD2X[ idx ] ) )
 			{
+				Temp.SetType( ch, SEN_RTD, CALIB_ADCSAMPLING_MS );
 				Calib.status.conv_ready = 1;
 				Calib.status.conv_idx = idx;
 				idx++;
@@ -824,6 +942,7 @@ static uint8_t calibration_task( sensor_et type, uint8_t ch, char cmd )
 			tprintf( "\r\n %dCH : Calibration Complete!\r\n" VT100_CURSOR_POS_RESTORE, ch + 1 );
 			idx = 0;
 			stage = CALIB_INIT;
+			AD7124.SetChannelExclusive( ch, 0 );
 			calibration_end = 1;
 			break;
 	}
@@ -832,11 +951,16 @@ static uint8_t calibration_task( sensor_et type, uint8_t ch, char cmd )
 
 static uint8_t calib_measure_point( sensor_et type, uint8_t ch, uint8_t idx, char cmd )
 {
-	static enum { POINT_IDLE, POINT_CONV_TC, POINT_CONV_RTD, POINT_CONV_RTD2X } stage = POINT_IDLE;
+	static enum { POINT_IDLE, POINT_CONV_TC, POINT_CONV_TC_VERIFY,
+		POINT_CONV_RTD, POINT_CONV_RTD_VERIFY,
+		POINT_CONV_RTD2X, POINT_CONV_RTD2X_VERIFY } stage = POINT_IDLE;
 	static Avgfilter_buffer_st avg_buf = {0};
 	static uint8_t active_ch = 0;
 	static uint8_t active_idx = 0;
-	uint8_t point_done = 0;
+	static calculate_st first_pass_tc;
+	static calculate_st first_pass_rtd;
+	static calculate_st first_pass_rtd2x;
+	uint8_t point_done = CALIB_POINT_PENDING;
 
 	if( cmd == 0x1B )
 	{
@@ -844,6 +968,7 @@ static uint8_t calib_measure_point( sensor_et type, uint8_t ch, uint8_t idx, cha
 		memset( &avg_buf, 0, sizeof( avg_buf ) );
 		Calib.status.On = 0;
 		Calib.status.conv_ready = 0;
+		AD7124.SetChannelExclusive( active_ch, 0 );
 		return 1;
 	}
 
@@ -886,9 +1011,15 @@ static uint8_t calib_measure_point( sensor_et type, uint8_t ch, uint8_t idx, cha
 		active_ch = ch;
 		active_idx = idx;
 		Calib.status.ch = ch;
+		Calib.status.conv_idx = idx;
 		Calib.status.On = 1;
 		Calib.status.conv_ready = 0;
 		memset( &avg_buf, 0, sizeof( avg_buf ) );
+		/* Keep the sibling channel on this AD7124 fully unexcited for the
+		 * duration of this point capture, instead of alternating excitation
+		 * between the two, so the sibling can't disturb this measurement and
+		 * capture time isn't shared with an unrelated channel. */
+		AD7124.SetChannelExclusive( ch, 1 );
 		Temp.SetType( ch, type, CALIB_ADCSAMPLING_MS );
 		ad7124_calib( ch, type, idx );
 	}
@@ -898,33 +1029,90 @@ static uint8_t calib_measure_point( sensor_et type, uint8_t ch, uint8_t idx, cha
 		case POINT_CONV_TC:
 			if( wait_avg_filter( SEN_TC_K, get_calibration_adc_value( active_ch ), &avg_buf, &calc_data[ active_ch ].TC[ active_idx ] ) )
 			{
-				calib_tc_point_mask[ active_ch ] |= ( 1u << active_idx );
-				Calib.status.conv_ready = 1;
-				Calib.status.conv_idx = active_idx;
+				/* First of two independent captures. Re-run the capture from
+				 * scratch before accepting the point, so a glitch affecting an
+				 * entire 100-sample window (not just an individual outlier
+				 * sample) gets caught instead of silently accepted. */
+				first_pass_tc = calc_data[ active_ch ].TC[ active_idx ];
+				memset( &avg_buf, 0, sizeof( avg_buf ) );
+				stage = POINT_CONV_TC_VERIFY;
+			}
+			break;
+
+		case POINT_CONV_TC_VERIFY:
+			if( wait_avg_filter( SEN_TC_K, get_calibration_adc_value( active_ch ), &avg_buf, &calc_data[ active_ch ].TC[ active_idx ] ) )
+			{
+				float diff = calc_data[ active_ch ].TC[ active_idx ].Convert - first_pass_tc.Convert;
+				if( diff < 0.0f ) diff = -diff;
+
 				stage = POINT_IDLE;
 				Calib.status.On = 0;
-				point_done = 1;
+				AD7124.SetChannelExclusive( active_ch, 0 );
+
+				if( diff > CALIB_POINT_VERIFY_TOL_MV )
+				{
+					point_done = CALIB_POINT_UNSTABLE;
+				}
+				else
+				{
+					calc_data[ active_ch ].TC[ active_idx ].Convert =
+						( calc_data[ active_ch ].TC[ active_idx ].Convert + first_pass_tc.Convert ) * 0.5f;
+					calc_data[ active_ch ].TC[ active_idx ].ADCraw =
+						( calc_data[ active_ch ].TC[ active_idx ].ADCraw + first_pass_tc.ADCraw ) / 2;
+					calib_tc_point_mask[ active_ch ] |= ( 1u << active_idx );
+					Calib.status.conv_ready = 1;
+					Calib.status.conv_idx = active_idx;
+					point_done = CALIB_POINT_OK;
+				}
 			}
 			break;
 
 		case POINT_CONV_RTD:
 			if( wait_avg_filter( SEN_RTD, get_calibration_adc_value( active_ch ), &avg_buf, &calc_data[ active_ch ].RTD[ active_idx ] ) )
 			{
-				if( active_idx <= CALIB_RTD_2X_SECTION )
+				first_pass_rtd = calc_data[ active_ch ].RTD[ active_idx ];
+				memset( &avg_buf, 0, sizeof( avg_buf ) );
+				stage = POINT_CONV_RTD_VERIFY;
+			}
+			break;
+
+		case POINT_CONV_RTD_VERIFY:
+			if( wait_avg_filter( SEN_RTD, get_calibration_adc_value( active_ch ), &avg_buf, &calc_data[ active_ch ].RTD[ active_idx ] ) )
+			{
+				float diff = calc_data[ active_ch ].RTD[ active_idx ].Convert - first_pass_rtd.Convert;
+				if( diff < 0.0f ) diff = -diff;
+
+				if( diff > CALIB_POINT_VERIFY_TOL_OHM )
 				{
-					ad7124_calib( active_ch, SEN_RTD2X, active_idx );
-					Temp.SetType( active_ch, SEN_RTD2X, CALIB_ADCSAMPLING_MS );
-					memset( &avg_buf, 0, sizeof( avg_buf ) );
-					stage = POINT_CONV_RTD2X;
+					stage = POINT_IDLE;
+					Calib.status.On = 0;
+					AD7124.SetChannelExclusive( active_ch, 0 );
+					point_done = CALIB_POINT_UNSTABLE;
 				}
 				else
 				{
-					calib_rtd_point_mask[ active_ch ] |= ( 1u << active_idx );
-					Calib.status.conv_ready = 1;
-					Calib.status.conv_idx = active_idx;
-					stage = POINT_IDLE;
-					Calib.status.On = 0;
-					point_done = 1;
+					calc_data[ active_ch ].RTD[ active_idx ].Convert =
+						( calc_data[ active_ch ].RTD[ active_idx ].Convert + first_pass_rtd.Convert ) * 0.5f;
+					calc_data[ active_ch ].RTD[ active_idx ].ADCraw =
+						( calc_data[ active_ch ].RTD[ active_idx ].ADCraw + first_pass_rtd.ADCraw ) / 2;
+
+					if( active_idx <= CALIB_RTD_2X_SECTION )
+					{
+						ad7124_calib( active_ch, SEN_RTD2X, active_idx );
+						Temp.SetType( active_ch, SEN_RTD2X, CALIB_ADCSAMPLING_MS );
+						memset( &avg_buf, 0, sizeof( avg_buf ) );
+						stage = POINT_CONV_RTD2X;
+					}
+					else
+					{
+						calib_rtd_point_mask[ active_ch ] |= ( 1u << active_idx );
+						Calib.status.conv_ready = 1;
+						Calib.status.conv_idx = active_idx;
+						stage = POINT_IDLE;
+						Calib.status.On = 0;
+						AD7124.SetChannelExclusive( active_ch, 0 );
+						point_done = CALIB_POINT_OK;
+					}
 				}
 			}
 			break;
@@ -932,13 +1120,39 @@ static uint8_t calib_measure_point( sensor_et type, uint8_t ch, uint8_t idx, cha
 		case POINT_CONV_RTD2X:
 			if( wait_avg_filter( SEN_RTD2X, get_calibration_adc_value( active_ch ), &avg_buf, &calc_data[ active_ch ].RTD2X[ active_idx ] ) )
 			{
-				calib_rtd_point_mask[ active_ch ] |= ( 1u << active_idx );
-				calib_rtd2x_point_mask[ active_ch ] |= ( 1u << active_idx );
-				Calib.status.conv_ready = 1;
-				Calib.status.conv_idx = active_idx;
+				first_pass_rtd2x = calc_data[ active_ch ].RTD2X[ active_idx ];
+				memset( &avg_buf, 0, sizeof( avg_buf ) );
+				stage = POINT_CONV_RTD2X_VERIFY;
+			}
+			break;
+
+		case POINT_CONV_RTD2X_VERIFY:
+			if( wait_avg_filter( SEN_RTD2X, get_calibration_adc_value( active_ch ), &avg_buf, &calc_data[ active_ch ].RTD2X[ active_idx ] ) )
+			{
+				float diff = calc_data[ active_ch ].RTD2X[ active_idx ].Convert - first_pass_rtd2x.Convert;
+				if( diff < 0.0f ) diff = -diff;
+
+				Temp.SetType( active_ch, SEN_RTD, CALIB_ADCSAMPLING_MS );
 				stage = POINT_IDLE;
 				Calib.status.On = 0;
-				point_done = 1;
+				AD7124.SetChannelExclusive( active_ch, 0 );
+
+				if( diff > CALIB_POINT_VERIFY_TOL_OHM )
+				{
+					point_done = CALIB_POINT_UNSTABLE;
+				}
+				else
+				{
+					calc_data[ active_ch ].RTD2X[ active_idx ].Convert =
+						( calc_data[ active_ch ].RTD2X[ active_idx ].Convert + first_pass_rtd2x.Convert ) * 0.5f;
+					calc_data[ active_ch ].RTD2X[ active_idx ].ADCraw =
+						( calc_data[ active_ch ].RTD2X[ active_idx ].ADCraw + first_pass_rtd2x.ADCraw ) / 2;
+					calib_rtd_point_mask[ active_ch ] |= ( 1u << active_idx );
+					calib_rtd2x_point_mask[ active_ch ] |= ( 1u << active_idx );
+					Calib.status.conv_ready = 1;
+					Calib.status.conv_idx = active_idx;
+					point_done = CALIB_POINT_OK;
+				}
 			}
 			break;
 

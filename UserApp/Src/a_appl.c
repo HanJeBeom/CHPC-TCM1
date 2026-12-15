@@ -25,23 +25,9 @@
 /** DATATYPES ****************************************************************/
 /*****************************************************************************/
 
-typedef enum
-{
-	BOOT_LED_IDLE  = 0,
-	BOOT_LED_RUN_1,
-	BOOT_LED_COM_1,
-	BOOT_LED_ERR_1,
-	BOOT_LED_RUN_2,
-	BOOT_LED_COM_2,
-	BOOT_LED_ERR_2,
-} boot_led_step_et;
-
 /*****************************************************************************/
 /** FUNCTION DECLARATIONS ****************************************************/
 /*****************************************************************************/
-
-static void boot_led_start( void );
-static void boot_led_task( void );
 
 /*****************************************************************************/
 /** GLOBAL VARIABLES *********************************************************/
@@ -52,10 +38,8 @@ static void boot_led_task( void );
 /*****************************************************************************/
 
 static AppTimerData_ut can_start_delay_timer = { .All = 0 };
-static AppTimerData_ut run_led_toggle_timer  = { .All = 0 };
-static AppTimerData_ut boot_led_timer        = { .All = 0 };
-static bool            run_led_status        = true;
-static boot_led_step_et boot_led_step        = BOOT_LED_IDLE;
+static AppTimerData_ut run_led_toggle_timer = { .All = 0 };
+static bool run_led_status = true;
 
 /*****************************************************************************/
 /** FUNCTION DEFINITIONS *****************************************************/
@@ -86,10 +70,6 @@ void UserApplication_Init( void )
 	UsbCdcInit();
 
 	CalibrationInit();
-	if( Calib.IsDone() )
-	{
-		boot_led_start();
-	}
 	TempInit();
 
 #if !defined( USE_LEGACY_TERMINAL )
@@ -112,66 +92,19 @@ void UserApplication_Init( void )
 }
 
 /******************************************************************************
- * @brief 
- * 
+ * @brief
+ *
  *****************************************************************************/
-/******************************************************************************
- * @brief Start the boot LED sequence (called once if calibration is done).
- *****************************************************************************/
-static void boot_led_start( void )
-{
-	boot_led_step = BOOT_LED_RUN_1;
-	DIO.Output( LED_RUN, LED_ON );
-	AppTimer.Start( &boot_led_timer, 0.5f );
-}
-
-/******************************************************************************
- * @brief Non-blocking state machine: cycles LED_RUN → LED_COM → LED_ERR × 2.
- *****************************************************************************/
-static void boot_led_task( void )
-{
-	if( BOOT_LED_IDLE == boot_led_step )           return;
-	if( !AppTimer.IsExpired( &boot_led_timer ) )   return;
-
-	switch( boot_led_step )
-	{
-		case BOOT_LED_RUN_1:
-		case BOOT_LED_RUN_2:   DIO.Output( LED_RUN, LED_OFF );  break;
-		case BOOT_LED_COM_1:
-		case BOOT_LED_COM_2:   DIO.Output( LED_COM, LED_OFF );  break;
-		case BOOT_LED_ERR_1:
-		case BOOT_LED_ERR_2:   DIO.Output( LED_ERR, LED_OFF );  break;
-		default:               break;
-	}
-
-	boot_led_step++;
-
-	switch( boot_led_step )
-	{
-		case BOOT_LED_RUN_1:
-		case BOOT_LED_RUN_2:   DIO.Output( LED_RUN, LED_ON );  AppTimer.Start( &boot_led_timer, 0.5f );  break;
-		case BOOT_LED_COM_1:
-		case BOOT_LED_COM_2:   DIO.Output( LED_COM, LED_ON );  AppTimer.Start( &boot_led_timer, 0.5f );  break;
-		case BOOT_LED_ERR_1:
-		case BOOT_LED_ERR_2:   DIO.Output( LED_ERR, LED_ON );  AppTimer.Start( &boot_led_timer, 0.5f );  break;
-		default:               boot_led_step = BOOT_LED_IDLE;                                             break;
-	}
-}
-
 void UserApplication( void )
 {
 	if( AppTimer.IsExpired( &run_led_toggle_timer ) )
 	{
 		AppTimer.Start( &run_led_toggle_timer, CFG.system.Run ? 0.1f : 0.5f );
 
-		if( BOOT_LED_IDLE == boot_led_step )
-		{
-			DIO.Output( LED_RUN, run_led_status );
-			run_led_status = !run_led_status;
-		}
-	}
+		DIO.Output( LED_RUN, run_led_status );
 
-	boot_led_task();
+		run_led_status = !run_led_status;
+	}
 
 	if( AppTimer.IsExpired( &can_start_delay_timer ) )
 	{
@@ -189,7 +122,6 @@ void UserApplication( void )
 
 	UartRxTask();
 	UsbCdcTask();
-	EepromTask();
 
 	//TestSmpsTask();
 	ModbusMasterTask();

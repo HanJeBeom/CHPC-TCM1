@@ -27,7 +27,7 @@ extern "C" {
 /** MACRO DEFINITIONS ********************************************************/
 /*****************************************************************************/
 
-#define TF_LINE_MAX			192		// Maximum request/response line including ADC diagnostics
+#define TF_LINE_MAX			256		// Maximum request/response line including ADC diagnostics (!MEAS MEASFMT=2 needs ~200)
 
 /*****************************************************************************/
 /** DATATYPES ****************************************************************/

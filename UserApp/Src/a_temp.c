@@ -71,6 +71,7 @@ typedef struct TEMP_struct
 	float					ColdJ;
 	float 					HotJ[ MAX_TEMP_CHANNEL ];
 	uint32_t				SampleGeneration[ MAX_TEMP_CHANNEL ];
+	uint32_t				SampleTimestamp[ MAX_TEMP_CHANNEL ];
 	Temp_Calib_st			Calib[ MAX_TEMP_CHANNEL ];
 } TEMP_st;
 
@@ -89,8 +90,11 @@ static float get_ch_temp( int16_t ch );
 static float get_cold_junction( void );
 static float get_tc_mv( uint8_t ch );
 static uint32_t get_sample_generation( uint8_t ch );
+static uint32_t get_sample_timestamp( uint8_t ch );
+static float get_rtd_resistance( sensor_et type, uint8_t ch );
 static float Convert_adc_to_mV( int32_t Value, float sampling_period );
 static float Convert_adc_to_Resistor( sensor_et type, uint32_t Value, float sampling_period );
+static float Convert_RTD_Resistor_to_Temp( float resistance );
 
 /*****************************************************************************/
 /** LOCAL VARIABLES **********************************************************/
@@ -119,11 +123,14 @@ const temp_st Temp =
 	.SetType = set_ch_type,
 	.GetTemp = get_ch_temp,
 	.ConvToRes = Convert_adc_to_Resistor,
+	.ConvResToRTDTemp = Convert_RTD_Resistor_to_Temp,
 	.ConvTomV = Convert_adc_to_mV,
 	.GetCjTemp = get_cold_junction,
 	.GetTCTemp = TC_Conversion,
 	.GetTCmV = get_tc_mv,
 	.GetSampleGeneration = get_sample_generation,
+	.GetSampleTimestamp = get_sample_timestamp,
+	.GetRTDResistance = get_rtd_resistance,
 };
 
 /*****************************************************************************/
@@ -225,6 +232,16 @@ static uint32_t get_sample_generation( uint8_t ch )
 	return TEMP.SampleGeneration[ ch ];
 }
 
+/******************************************************************************
+ * @brief Return the completion timestamp of the latest filtered sample.
+ *****************************************************************************/
+static uint32_t get_sample_timestamp( uint8_t ch )
+{
+	if( ch >= MAX_TEMP_CHANNEL ) return 0;
+
+	return TEMP.SampleTimestamp[ ch ];
+}
+
 
 /******************************************************************************
  * @brief 
@@ -291,6 +308,38 @@ static float LUT_In_to_Out( float input, const float* lookup, const float minimu
 	}
 
 	return ( lookup[ idx ] + ( input - ( minimum + segment * idx ) ) * ( lookup[ idx + 1 ] - lookup[ idx ] ) / segment );
+}
+
+/******************************************************************************
+ * @brief Convert a PT100 resistance to temperature using the product LUT.
+ *
+ * This conversion intentionally does not apply application gain/offset
+ * calibration so that each calibration RAW sample can be inspected directly.
+ *****************************************************************************/
+static float Convert_RTD_Resistor_to_Temp( float resistance )
+{
+	if( resistance < RMIN )
+	{
+		return LUT_RTD_Resistor_to_Temp[ 0 ]
+			+ ( resistance - RMIN )
+			* ( LUT_RTD_Resistor_to_Temp[ 1 ] - LUT_RTD_Resistor_to_Temp[ 0 ] )
+			/ RSEG;
+	}
+
+	if( resistance > RMAX )
+	{
+		return LUT_RTD_Resistor_to_Temp[ NSEG - 1 ]
+			+ ( resistance - ( RMAX - RSEG ) )
+			* ( LUT_RTD_Resistor_to_Temp[ NSEG ] - LUT_RTD_Resistor_to_Temp[ NSEG - 1 ] )
+			/ RSEG;
+	}
+
+	return LUT_In_to_Out(
+		resistance,
+		LUT_RTD_Resistor_to_Temp,
+		RMIN,
+		RMAX,
+		RSEG );
 }
 
 /******************************************************************************
@@ -372,7 +421,8 @@ static float calibrate_temp( uint8_t ch, float ConvertValue, const int MaxSectio
 			break;
 		}
 	}
-	return ( ( ConvertValue - TEMP.Calib[ ch ].pAppl[ index ].offset ) * TEMP.Calib[ ch ].pAppl[ index ].gain );
+	return ( ConvertValue - TEMP.Calib[ ch ].pAppl[ index ].offset )
+		* TEMP.Calib[ ch ].pAppl[ index ].gain;
 }
 
 /******************************************************************************
@@ -428,19 +478,25 @@ static float TC_Conversion( sensor_et type, uint8_t ch, float ColdJTemp )
  *****************************************************************************/
 static float RTD_Conversion( sensor_et type, uint8_t ch )
 {
-	float calib_Reistor = 0.0f;
-	float Resistor = Convert_adc_to_Resistor( type, AD7124.GetValue( ch ), AD7124.GetSamplePeriod( ch ) );
-	
-	if( type == SEN_RTD2X )
-	{
-		calib_Reistor = calibrate_temp( ch, Resistor, CALIB_RTD_2X_SECTION );
-	}
-	else
-	{
-		calib_Reistor = calibrate_temp( ch, Resistor, CALIB_RTD_SECTION );
-	}
+	return LUT_In_to_Out( get_rtd_resistance( type, ch ),
+		LUT_RTD_Resistor_to_Temp, RMIN, RMAX, RSEG );
+}
 
-	return LUT_In_to_Out( calib_Reistor, LUT_RTD_Resistor_to_Temp, RMIN, RMAX, RSEG );
+/******************************************************************************
+ * @brief Return the calibrated RTD resistance used for temperature conversion.
+ *****************************************************************************/
+static float get_rtd_resistance( sensor_et type, uint8_t ch )
+{
+	float resistance;
+
+	if( ch >= MAX_TEMP_CHANNEL ) return 0.0f;
+	if( ( SEN_RTD != type ) && ( SEN_RTD2X != type ) ) return 0.0f;
+
+	resistance = Convert_adc_to_Resistor( type, AD7124.GetValue( ch ),
+		AD7124.GetSamplePeriod( ch ) );
+
+	return calibrate_temp( ch, resistance,
+		( SEN_RTD2X == type ) ? CALIB_RTD_2X_SECTION : CALIB_RTD_SECTION );
 }
 
 /******************************************************************************
@@ -494,34 +550,47 @@ void TempInit( void )
  *****************************************************************************/
 void TemperatureTask( void )
 {
-	if( AD7124.dev[ 0 ].Status.cycled && AD7124.dev[ 1 ].Status.cycled )
+	uint8_t active_mask = AD7124.GetActiveDeviceMask();
+	bool all_cycled = ( 0u != active_mask );
+	bool all_aquired = ( 0u != active_mask );
+
+	for( int dev = 0; dev < MAX_ADC_DEV; dev++ )
 	{
-		AD7124.dev[ 0 ].Status.cycled = 0;
-		AD7124.dev[ 1 ].Status.cycled = 0;
+		if( 0u == ( active_mask & ( 1u << dev ) ) ) continue;
+		if( !AD7124.dev[ dev ].Status.cycled ) all_cycled = false;
+		if( !AD7124.dev[ dev ].Status.aquired ) all_aquired = false;
+	}
+
+	if( all_cycled )
+	{
+		for( int dev = 0; dev < MAX_ADC_DEV; dev++ )
+		{
+			if( active_mask & ( 1u << dev ) )
+			{
+				AD7124.dev[ dev ].Status.cycled = 0;
+			}
+		}
 	
 		TEMP.ColdJ = TCN75A.GetTemperature();
 	}
 
-	if( AD7124.dev[ 0 ].Status.aquired && AD7124.dev[ 1 ].Status.aquired )
+	if( all_aquired )
 	{
-		AD7124.dev[ 0 ].Status.aquired = 0;
-		AD7124.dev[ 1 ].Status.aquired = 0;
-		
 		Calib.status.vaild_raw_value = 1;
 
-		for( int ch = 0; ch < MAX_TEMP_CHANNEL; ch++ )
-		{
-			TEMP.HotJ[ ch ] = Calculate_Hot_Junction( ch );
-		}
-
-		/* Both ADC devices acquire the same internal channel in lockstep.  Only
-		 * those two external channels received a fresh conversion this cycle. */
 		for( int dev = 0; dev < MAX_ADC_DEV; dev++ )
 		{
-			uint8_t ch = ( uint8_t )( dev * MAX_ADC_CH + AD7124.dev[ dev ].Status.channel );
+			if( 0u == ( active_mask & ( 1u << dev ) ) ) continue;
+
+			uint8_t ch = ( uint8_t )( dev * MAX_ADC_CH
+				+ AD7124.dev[ dev ].Status.channel );
+			AD7124.dev[ dev ].Status.aquired = 0;
+
 			if( ch < MAX_TEMP_CHANNEL )
 			{
+				TEMP.HotJ[ ch ] = Calculate_Hot_Junction( ch );
 				TEMP.SampleGeneration[ ch ]++;
+				TEMP.SampleTimestamp[ ch ] = HAL_GetTick();
 			}
 		}
 	}

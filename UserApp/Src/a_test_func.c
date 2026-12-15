@@ -29,11 +29,18 @@
 #define TF_LOG_PERIOD			0.1f	// CL1/CHPP-8021 CSV snapshot period
 #define TF_LOG_COLUMNS			68
 #define TF_LOG_LINE_MAX		1024
+#define TF_ADC_ALL_DEVICES		( ( uint8_t )( ( 1u << MAX_ADC_DEV ) - 1u ) )	// normal measurement uses every ADC device
 #define TF_CAL_HB_PERIOD		0.5f	// calibration heartbeat event period
 #define TF_GET_SETTLE_TIME		0.5f	// wait for a fresh ADC value after sensor type change
 #define TF_GET_TIMEOUT			3.0f	// FW single GET measurement timeout
 #define TF_GET_HB_PERIOD		0.5f	// pending GET progress event period
-#define TF_CAL_DONE_LINE_MAX	256		// RTD and RTD2X conversion fields in one CAL DONE line
+#define TF_CAL_DONE_LINE_MAX	384		// RTD and RTD2X conversion fields in one CAL DONE line (8 RTD + 7 RTD2X points)
+#define TF_RAW_MAX_SAMPLES		100		// diagnostic RAW samples buffered before USB output
+#define TF_RAW_DEFAULT_OFFSET	0x800000U	// AD7124 reset value: bypass EEPROM offset
+#define TF_RAW_DEFAULT_GAIN		0x500000U	// AD7124 reset value: bypass EEPROM gain
+#define TF_MEAS_TRIM_WINDOW		7
+#define TF_MEAS_FORMAT_VERSION	2		// !MEAS RTD line: ADC_RAW/ADC_CAL/ADC_FILT/RES_RAW
+#define TF_ADC_CODE_MAX			0x00ffffffL
 
 #define TF_TC_DEFAULT_TYPE		SEN_TC_K
 #define TF_MEAS_CHANNELS		4		// number of on-board temperature channels
@@ -46,6 +53,7 @@
 #define TF_ERR_CAL_STATE		11		// not in calibration state / order error
 #define TF_ERR_CAL_VALIDATION	12		// measured value out of ±1 % tolerance
 #define TF_ERR_TOKEN			13		// dangerous action token mismatch
+#define TF_ERR_CAL_UNSTABLE		14		// two independent point captures disagreed; retry the point
 #define TF_ERR_EEPROM			20		// eeprom access failure
 #define TF_ERR_INTERNAL			99		// internal error
 
@@ -63,6 +71,19 @@ typedef enum
 	TF_GET_WAIT_SAMPLE,
 } tf_get_state_et;
 
+typedef enum
+{
+	TF_RAW_IDLE = 0,
+	TF_RAW_COLLECT,
+	TF_RAW_DUMP,
+} tf_raw_state_et;
+
+typedef struct
+{
+	uint32_t elapsed_ms;
+	int32_t raw;
+} tf_raw_sample_st;
+
 typedef struct test_func_state_struct_Tag
 {
 	char			line[ TF_LINE_MAX ];
@@ -77,6 +98,14 @@ typedef struct test_func_state_struct_Tag
 	{
 		bool		on;
 		sensor_et	type;
+		uint32_t	seq;
+		uint32_t	last_generation[ TF_MEAS_CHANNELS ];
+		uint32_t	valid_count[ TF_MEAS_CHANNELS ];
+		int32_t		trim_buf[ TF_MEAS_CHANNELS ][ TF_MEAS_TRIM_WINDOW ];
+		uint8_t		trim_count[ TF_MEAS_CHANNELS ];
+		uint8_t		trim_index[ TF_MEAS_CHANNELS ];
+		uint8_t		ready_mask;
+		uint8_t		ch_mask;
 	} meas;
 
 	struct
@@ -99,6 +128,18 @@ typedef struct test_func_state_struct_Tag
 		sensor_et	original_type;
 		uint16_t	original_sampling_period;
 	} get;
+
+	struct
+	{
+		tf_raw_state_et state;
+		uint8_t ch;
+		uint16_t target_count;
+		uint16_t sample_count;
+		uint16_t dump_index;
+		uint32_t start_tick;
+		uint32_t last_generation;
+		tf_raw_sample_st sample[ TF_RAW_MAX_SAMPLES ];
+	} raw;
 
 	struct
 	{
@@ -245,6 +286,10 @@ static bool tf_sensor_override_acquire( uint8_t ch, sensor_et type )
 	tf.get.original_sampling_period = AD7124.GetSamplePeriod( ch );
 	tf.get.override_active = true;
 
+	/* Calibration and previous GET operations may leave only another ADC
+	 * device active.  Select the device that physically owns this channel
+	 * before waiting for its sample generation to advance. */
+	AD7124.SetActiveDeviceMask( ( uint8_t )( 1u << ( ch / MAX_ADC_CH ) ) );
 	Temp.SetType( ( int16_t )ch, type, DEFAULT_SAMPLING_PERIOD_MS );
 	return true;
 }
@@ -536,9 +581,10 @@ static int tf_ch_reg( int base_ch1_reg, int ch )
 static void tf_cmd_hello( void )
 {
 	tf.session = true;
-	test_func_emit( "<HELLO OK MCU=%04X REV=%04X BUILD=%06lX PLM=%08lX\n",
+	test_func_emit( "<HELLO OK MCU=%04X REV=%04X BUILD=%06lX PLM=%08lX MEASFMT=%u\n",
 		CFG.system.MCU, CFG.system.REVISION,
-		( unsigned long )CFG.system.BUILD_DATE, ( unsigned long )TCM1_PLM_CODE );
+		( unsigned long )CFG.system.BUILD_DATE, ( unsigned long )TCM1_PLM_CODE,
+		( unsigned int )TF_MEAS_FORMAT_VERSION );
 }
 
 static void tf_cmd_ver( void )
@@ -587,6 +633,7 @@ static void tf_cmd_get( const char * s )
 {
 	char sub[ 12 ];
 	int32_t ch = 0;
+	int32_t count = TF_RAW_MAX_SAMPLES;
 
 	if( !tf_word( s, 1, sub, sizeof( sub ) ) )
 	{
@@ -602,6 +649,56 @@ static void tf_cmd_get( const char * s )
 			return;
 		}
 		test_func_emit( "<GET OK CH=%ld TEMP=%.3f\n", ( long )ch, Temp.GetTemp( ( int16_t )ch ) );
+	}
+	else if( 0 == strcmp( sub, "RAW" ) )
+	{
+		char type_name[ 12 ];
+
+		if( !tf_word( s, 2, type_name, sizeof( type_name ) )
+			|| ( 0 != strcmp( type_name, "RTD" ) )
+			|| !tf_get_int( s, "CH", &ch )
+			|| ( ch < 0 ) || ( ch >= TF_MEAS_CHANNELS ) )
+		{
+			tf_err( "GET", TF_ERR_RANGE );
+			return;
+		}
+		if( tf_find_val( s, "COUNT", type_name, sizeof( type_name ) )
+			&& ( !tf_get_int( s, "COUNT", &count )
+				|| ( count < 1 ) || ( count > TF_RAW_MAX_SAMPLES ) ) )
+		{
+			tf_err( "GET", TF_ERR_RANGE );
+			return;
+		}
+		if( ( TF_RAW_IDLE != tf.raw.state )
+			|| ( TF_GET_IDLE != tf.get.state )
+			|| tf.get.override_active || tf.meas.on
+			|| tf.cal.on || tf.cal.point_on || tf.cal.save_on || Calib.status.On
+			|| tf_control_run_is_active() )
+		{
+			test_func_emit( "<GET RAW ERR %d REASON=BUSY\n", TF_ERR_CAL_STATE );
+			return;
+		}
+		if( !tf_sensor_override_acquire( ( uint8_t )ch, SEN_RTD ) )
+		{
+			test_func_emit( "<GET RAW ERR %d REASON=INTERNAL_STATE\n", TF_ERR_INTERNAL );
+			return;
+		}
+
+		tf.raw.state = TF_RAW_COLLECT;
+		tf.raw.ch = ( uint8_t )ch;
+		tf.raw.target_count = ( uint16_t )count;
+		tf.raw.sample_count = 0;
+		tf.raw.dump_index = 0;
+		tf.raw.start_tick = HAL_GetTick();
+		tf.raw.last_generation = Temp.GetSampleGeneration( ( uint8_t )ch );
+
+		/* RAW diagnostics must not include the calibration factors loaded from
+		 * EEPROM.  Use the AD7124 reset calibration values while this GET owns
+		 * the channel; tf_pending_get_finish() restores the normal sensor setup. */
+		AD7124.ApplyCalibData( ( uint8_t )ch,
+			TF_RAW_DEFAULT_GAIN, TF_RAW_DEFAULT_OFFSET );
+		test_func_emit( "<GET RAW ACK TYPE=RTD CH=%ld COUNT=%ld FILTER=OFF CAL=OFF\n",
+			( long )ch, ( long )count );
 	}
 	else if( 0 == strcmp( sub, "RTD" ) )
 	{
@@ -632,7 +729,7 @@ static void tf_cmd_get( const char * s )
 			tf_err( "GET", TF_ERR_RANGE );
 			return;
 		}
-		test_func_emit( "<GET OK CH=%ld RAW=%ld\n", ( long )ch, ( long )AD7124.GetValue( ( uint8_t )ch ) );
+		test_func_emit( "<GET OK CH=%ld RAW=%ld\n", ( long )ch, ( long )AD7124.GetRawValue( ( uint8_t )ch ) );
 	}
 	else if( 0 == strcmp( sub, "BOARD" ) )
 	{
@@ -666,6 +763,59 @@ static void tf_cmd_get( const char * s )
 	else
 	{
 		tf_err( "GET", TF_ERR_ARG );
+	}
+}
+
+/******************************************************************************
+ * @brief Capture each uncalibrated ADC conversion without a software filter,
+ * then dump one line per task.
+ *****************************************************************************/
+static void tf_raw_task( void )
+{
+	if( TF_RAW_COLLECT == tf.raw.state )
+	{
+		uint32_t generation = Temp.GetSampleGeneration( tf.raw.ch );
+
+		if( generation != tf.raw.last_generation )
+		{
+			int32_t raw;
+
+			tf.raw.last_generation = generation;
+			raw = AD7124.GetRawValue( tf.raw.ch );
+
+			tf.raw.sample[ tf.raw.sample_count ].elapsed_ms =
+				HAL_GetTick() - tf.raw.start_tick;
+			tf.raw.sample[ tf.raw.sample_count ].raw = raw;
+			tf.raw.sample_count++;
+
+			if( tf.raw.sample_count >= tf.raw.target_count )
+			{
+				tf_pending_get_finish( !tf_control_run_is_active() );
+				tf.raw.state = TF_RAW_DUMP;
+				tf.raw.dump_index = 0;
+				test_func_emit( "!RAW BEGIN TYPE=RTD CH=%u COUNT=%u FILTER=OFF CAL=OFF\n",
+					tf.raw.ch, tf.raw.sample_count );
+			}
+		}
+	}
+	else if( TF_RAW_DUMP == tf.raw.state )
+	{
+		uint16_t idx = tf.raw.dump_index;
+
+		if( idx < tf.raw.sample_count )
+		{
+			test_func_emit( "!RAW IDX=%u ELAPSED_MS=%lu RAW=%ld\n",
+				idx,
+				( unsigned long )tf.raw.sample[ idx ].elapsed_ms,
+				( long )tf.raw.sample[ idx ].raw );
+			tf.raw.dump_index++;
+		}
+		else
+		{
+			test_func_emit( "<GET RAW OK TYPE=RTD CH=%u COUNT=%u\n",
+				tf.raw.ch, tf.raw.sample_count );
+			tf.raw.state = TF_RAW_IDLE;
+		}
 	}
 }
 
@@ -1023,12 +1173,89 @@ static void tf_cmd_test( const char * s )
 }
 
 /******************************************************************************
+ * @brief EEPROM AD7124 calibration slot used by the current MEAS type.
+ *****************************************************************************/
+static sensor_et tf_meas_calib_type( void )
+{
+	return ( tf.meas.type == SEN_RTD2X ) ? SEN_RTD2X
+		: ( ( tf.meas.type == SEN_RTD ) ? SEN_RTD : SEN_TC_K );
+}
+
+/******************************************************************************
+ * @brief Whether the current MEAS type uses the staged RTD stream, where the
+ *        AD7124 runs uncalibrated and the firmware applies its gain/offset.
+ *****************************************************************************/
+static bool tf_meas_is_rtd( void )
+{
+	return ( SEN_RTD == tf.meas.type ) || ( SEN_RTD2X == tf.meas.type );
+}
+
+/******************************************************************************
+ * @brief Restore each MEAS channel's normal sensor setup and EEPROM AD7124
+ *        gain/offset.  Temp.SetType() skips an unchanged type, so the AD7124
+ *        calibration registers are written explicitly.
+ *****************************************************************************/
+static void tf_meas_restore_calib( void )
+{
+	sensor_et calib_type = tf_meas_calib_type();
+
+	for( int16_t ch = 0; ch < TF_MEAS_CHANNELS; ch++ )
+	{
+		if( tf.meas.ch_mask & ( 1u << ch ) )
+		{
+			Temp.SetType( ch, tf.meas.type, DEFAULT_SAMPLING_PERIOD_MS );
+			AD7124.ApplyCalibData( ( uint8_t )ch,
+				Calib.data[ ch ].AD7124[ calib_type ].gain,
+				Calib.data[ ch ].AD7124[ calib_type ].offset );
+		}
+	}
+}
+
+/******************************************************************************
+ * @brief Signed division rounded to the nearest integer (den > 0).
+ *****************************************************************************/
+static int64_t tf_div_round( int64_t num, int64_t den )
+{
+	return ( num >= 0 ) ? ( ( num + den / 2 ) / den ) : -( ( -num + den / 2 ) / den );
+}
+
+/******************************************************************************
+ * @brief Apply the channel's EEPROM AD7124 gain/offset to an uncalibrated
+ *        unipolar ADC code, reproducing what the AD7124 would output with
+ *        those values in its calibration registers.
+ * @note  AD7124 unipolar transfer function:
+ *          DATA = ( 0.75 * VIN / VREF * 2^24 - ( OFFSET - 0x800000 ) ) * GAIN / 0x400000
+ *        The raw code was converted with OFFSET = 0x800000 and GAIN = factory
+ *        gain, so the modulator term is recovered as raw * 0x400000 / factory.
+ *        Intermediate values carry 8 extra fractional bits.  The result is
+ *        clamped to the 24-bit code range like the AD7124 output.
+ *****************************************************************************/
+static int32_t tf_meas_apply_adc_cal( uint8_t ch, int32_t raw )
+{
+	const Calib_AD7124_st * cal = &Calib.data[ ch ].AD7124[ tf_meas_calib_type() ];
+	uint32_t factory = AD7124.GetFactoryGain( ch );
+	int64_t x8;
+	int64_t code;
+
+	if( 0u == factory ) return raw;
+
+	x8 = tf_div_round( ( int64_t )raw * ( 1LL << 30 ), ( int64_t )factory );
+	x8 -= ( ( int64_t )cal->offset - 0x800000LL ) * 256LL;
+	code = tf_div_round( x8 * ( int64_t )cal->gain, 1LL << 30 );
+
+	if( code < 0 ) code = 0;
+	if( code > TF_ADC_CODE_MAX ) code = TF_ADC_CODE_MAX;
+	return ( int32_t )code;
+}
+
+/******************************************************************************
  * @brief MEAS (continuous temperature stream) commands.
  *****************************************************************************/
 static void tf_cmd_meas( const char * s )
 {
 	char sub[ 8 ];
 	char arg[ 8 ];
+	int32_t ch_mask;
 
 	if( !tf_word( s, 1, sub, sizeof( sub ) ) )
 	{
@@ -1049,24 +1276,132 @@ static void tf_cmd_meas( const char * s )
 			return;
 		}
 		tf.meas.type = tf_sensor_from_name( arg );
+		ch_mask = 0x0f;
+		if( tf_get_int( s, "CHMASK", &ch_mask )
+			&& ( ( ch_mask <= 0 ) || ( ch_mask > 0x0f ) ) )
+		{
+			tf_err( "MEAS", TF_ERR_RANGE );
+			return;
+		}
+		tf.meas.ch_mask = ( uint8_t )ch_mask;
+		/* Remove all excitation before changing groups.  Channel configuration
+		 * is applied while both ADC devices are electrically inactive. */
+		AD7124.SetActiveDeviceMask( 0 );
 		for( int16_t ch = 0; ch < TF_MEAS_CHANNELS; ch++ )
 		{
-			Temp.SetType( ch, tf.meas.type, DEFAULT_SAMPLING_PERIOD_MS );
+			if( tf.meas.ch_mask & ( 1u << ch ) )
+			{
+				Temp.SetType( ch, tf.meas.type, DEFAULT_SAMPLING_PERIOD_MS );
+				if( tf_meas_is_rtd() )
+				{
+					/* RTD stream reports the uncalibrated AD7124 code (ADC_RAW), so
+					 * run the AD7124 with its factory gain and zero offset.  The
+					 * EEPROM AD7124 gain/offset is applied in firmware instead
+					 * (tf_meas_apply_adc_cal). */
+					AD7124.ApplyCalibData( ( uint8_t )ch,
+						AD7124.GetFactoryGain( ( uint8_t )ch ), TF_RAW_DEFAULT_OFFSET );
+				}
+				else
+				{
+					/* Apply the channel/type-specific AD7124 gain and offset loaded
+					 * from EEPROM before starting the PC measurement stream. */
+					sensor_et calib_type = tf_meas_calib_type();
+					AD7124.ApplyCalibData( ( uint8_t )ch,
+						Calib.data[ ch ].AD7124[ calib_type ].gain,
+						Calib.data[ ch ].AD7124[ calib_type ].offset );
+				}
+			}
+			tf.meas.last_generation[ ch ] =
+				Temp.GetSampleGeneration( ( uint8_t )ch );
+			tf.meas.valid_count[ ch ] = 0;
+			tf.meas.trim_count[ ch ] = 0;
+			tf.meas.trim_index[ ch ] = 0;
 		}
+		tf.meas.seq = 0;
+		tf.meas.ready_mask = 0;
+		AD7124.SetActiveDeviceMask(
+			( uint8_t )( ( ( tf.meas.ch_mask & 0x03u ) ? 0x01u : 0u )
+				| ( ( tf.meas.ch_mask & 0x0cu ) ? 0x02u : 0u ) ) );
 		tf.meas.on = true;
 		AppTimer.Start( &tf_meas_timer, TF_MEAS_PERIOD );
-		test_func_emit( "<MEAS OK\n" );
+		test_func_emit( "<MEAS OK TYPE=%s CHMASK=0x%02X\n",
+			tf_cal_type_name( tf.meas.type ), tf.meas.ch_mask );
+		/* Diagnostic: calibration factors used by tf_meas_apply_adc_cal() and the
+		 * AD7124 gain/offset registers read back from the chip. */
+		if( tf_meas_is_rtd() )
+		{
+			sensor_et calib_type = tf_meas_calib_type();
+
+			for( uint8_t ch = 0; ch < TF_MEAS_CHANNELS; ch++ )
+			{
+				if( 0u == ( tf.meas.ch_mask & ( 1u << ch ) ) ) continue;
+
+				uint8_t dev = ch / MAX_ADC_DEV;
+				uint8_t ach = ch % MAX_ADC_CH;
+				test_func_emit( "!MEASCAL CH=%u FGAIN=0x%06lX GAIN=0x%06lX OFFSET=0x%06lX CHIPGAIN=0x%06lX CHIPOFFSET=0x%06lX\n",
+					( unsigned int )( ch + 1u ),
+					( unsigned long )AD7124.GetFactoryGain( ch ),
+					( unsigned long )Calib.data[ ch ].AD7124[ calib_type ].gain,
+					( unsigned long )Calib.data[ ch ].AD7124[ calib_type ].offset,
+					( unsigned long )AD7124.GetRegister( dev, AD7124_Gain_0 + ach ),
+					( unsigned long )AD7124.GetRegister( dev, AD7124_Offset_0 + ach ) );
+			}
+		}
 	}
 	else if( 0 == strcmp( sub, "STOP" ) )
 	{
 		tf.meas.on = false;
 		AppTimer.Stop( &tf_meas_timer );
-		test_func_emit( "<MEAS OK\n" );
+		AD7124.SetActiveDeviceMask( 0 );
+		/* Restore each tested channel's normal EEPROM calibration data. */
+		tf_meas_restore_calib();
+		AD7124.SetActiveDeviceMask( TF_ADC_ALL_DEVICES );
+		test_func_emit( "<MEAS OK CHMASK=0x%02X SEQ=%lu CH1=%lu CH2=%lu CH3=%lu CH4=%lu\n",
+			tf.meas.ch_mask,
+			( unsigned long )tf.meas.seq,
+			( unsigned long )tf.meas.valid_count[ 0 ],
+			( unsigned long )tf.meas.valid_count[ 1 ],
+			( unsigned long )tf.meas.valid_count[ 2 ],
+			( unsigned long )tf.meas.valid_count[ 3 ] );
 	}
 	else
 	{
 		tf_err( "MEAS", TF_ERR_ARG );
 	}
+}
+
+/******************************************************************************
+ * @brief Moving Trim7-2: keep seven ADC conversions, remove the two lowest
+ *        and two highest values, and return the rounded mean of the middle 3.
+ *****************************************************************************/
+static bool tf_meas_trim7_2( uint8_t ch, int32_t raw, int32_t * filtered )
+{
+	int32_t sorted[ TF_MEAS_TRIM_WINDOW ];
+	int64_t sum;
+
+	if( ( ch >= TF_MEAS_CHANNELS ) || ( NULL == filtered ) ) return false;
+
+	tf.meas.trim_buf[ ch ][ tf.meas.trim_index[ ch ] ] = raw;
+	tf.meas.trim_index[ ch ] = ( uint8_t )( ( tf.meas.trim_index[ ch ] + 1u ) % TF_MEAS_TRIM_WINDOW );
+	if( tf.meas.trim_count[ ch ] < TF_MEAS_TRIM_WINDOW ) tf.meas.trim_count[ ch ]++;
+	if( tf.meas.trim_count[ ch ] < TF_MEAS_TRIM_WINDOW ) return false;
+
+	for( uint8_t i = 0; i < TF_MEAS_TRIM_WINDOW; i++ ) sorted[ i ] = tf.meas.trim_buf[ ch ][ i ];
+	for( uint8_t i = 1; i < TF_MEAS_TRIM_WINDOW; i++ )
+	{
+		int32_t value = sorted[ i ];
+		uint8_t j = i;
+		while( ( j > 0u ) && ( sorted[ j - 1u ] > value ) )
+		{
+			sorted[ j ] = sorted[ j - 1u ];
+			j--;
+		}
+		sorted[ j ] = value;
+	}
+
+	sum = ( int64_t )sorted[ 2 ] + sorted[ 3 ] + sorted[ 4 ];
+	*filtered = ( int32_t )( ( sum >= 0 ) ? ( ( sum + 1 ) / 3 ) : ( ( sum - 1 ) / 3 ) );
+	return true;
 }
 
 /******************************************************************************
@@ -1450,6 +1785,10 @@ static void tf_cal_start( const char * s )
 
 	tf.cal.type = ( 0 == strcmp( arg, "TC" ) ) ? TF_TC_DEFAULT_TYPE : tf_sensor_from_name( arg );
 	tf.cal.ch = ( uint8_t )ch;
+	/* The disconnected test-interface state disables every ADC device.  A
+	 * direct calibration session must explicitly re-enable the device that
+	 * owns the requested channel before Calib.Run() starts conversions. */
+	AD7124.SetActiveDeviceMask( ( uint8_t )( 1u << ( ( uint8_t )ch / MAX_ADC_CH ) ) );
 
 	/* Starting a new calibration invalidates the board's complete-calib flag. */
 	if( !Calib.ClearDoneFlag() )
@@ -1756,12 +2095,26 @@ static void tf_cal_point_start( const char * s )
 	tf.cal.point_on = true;
 	tf.cal.pending_commit = false;
 
-	if( Calib.MeasurePoint( type, tf.cal.point_ch, tf.cal.point_idx, ( char )0x0D ) )
+	/* Run only the ADC device that holds this calibration channel.
+	 * tf_adc_restore_if_idle() turns every device back on afterwards. */
+	AD7124.SetActiveDeviceMask( ( uint8_t )( 1u << ( ( uint8_t )ch / MAX_ADC_CH ) ) );
+
 	{
-		tf.cal.point_on = false;
-		Calib.status.On = 0;
-		tf_emit_cal_point_result( "<CAL POINT OK", type, ( uint8_t )ch, ( uint8_t )idx );
-		return;
+		uint8_t result = Calib.MeasurePoint( type, tf.cal.point_ch, tf.cal.point_idx, ( char )0x0D );
+		if( result )
+		{
+			tf.cal.point_on = false;
+			Calib.status.On = 0;
+			if( CALIB_POINT_UNSTABLE == result )
+			{
+				tf_err( "CAL", TF_ERR_CAL_UNSTABLE );
+			}
+			else
+			{
+				tf_emit_cal_point_result( "<CAL POINT OK", type, ( uint8_t )ch, ( uint8_t )idx );
+			}
+			return;
+		}
 	}
 
 	AppTimer.Start( &tf_cal_hb_timer, TF_CAL_HB_PERIOD );
@@ -1916,6 +2269,30 @@ static void tf_cmd_cal( const char * s )
 		Calib.status.conv_ready = 0;
 		Calib.status.save_diag_on = 0;
 		test_func_emit( "<CAL DONE CH=%d\n", tf.cal.ch );
+	}
+	else if( 0 == strcmp( sub, "DIAG" ) )
+	{
+		char arg[ 8 ];
+
+		if( !tf_word( s, 2, arg, sizeof( arg ) ) )
+		{
+			tf_err( "CAL", TF_ERR_ARG );
+			return;
+		}
+		if( 0 == strcmp( arg, "ON" ) )
+		{
+			Calib.status.raw_diag_on = 1;
+		}
+		else if( 0 == strcmp( arg, "OFF" ) )
+		{
+			Calib.status.raw_diag_on = 0;
+		}
+		else
+		{
+			tf_err( "CAL", TF_ERR_ARG );
+			return;
+		}
+		test_func_emit( "<CAL OK DIAG=%d\n", Calib.status.raw_diag_on );
 	}
 	else if( 0 == strcmp( sub, "COMP?" ) )
 	{
@@ -2125,6 +2502,7 @@ static void tf_process_line( const char * s )
 	else if( 0 == strcmp( cmd, "BYE" ) )
 	{
 		tf_pending_get_finish( !tf_control_run_is_active() );
+		tf.raw.state = TF_RAW_IDLE;
 		tf.log.on = false;
 		AppTimer.Stop( &tf_log_timer );
 		tf.session = false;
@@ -2197,12 +2575,114 @@ static void tf_stream_task( void )
 {
 	tf_log_stream_task();
 
-	if( tf.meas.on && AppTimer.IsExpired( &tf_meas_timer ) )
+	if( tf.meas.on
+		&& ( ( SEN_RTD == tf.meas.type ) || ( SEN_RTD2X == tf.meas.type ) ) )
+	{
+		for( uint8_t ch = 0; ch < TF_MEAS_CHANNELS; ch++ )
+		{
+			uint32_t generation = Temp.GetSampleGeneration( ch );
+
+			if( ( tf.meas.ch_mask & ( 1u << ch ) )
+				&& ( generation != tf.meas.last_generation[ ch ] ) )
+			{
+				tf.meas.last_generation[ ch ] = generation;
+				tf.meas.ready_mask |= ( uint8_t )( 1u << ch );
+			}
+		}
+
+		if( tf.meas.ch_mask
+			== ( tf.meas.ready_mask & tf.meas.ch_mask ) )
+		{
+			tf.meas.seq++;
+
+			for( uint8_t ch = 0; ch < TF_MEAS_CHANNELS; ch++ )
+			{
+				if( 0u == ( tf.meas.ch_mask & ( 1u << ch ) ) ) continue;
+
+				/* Staged RTD path (MEASFMT=2):
+				 *   ADC_RAW  - uncalibrated AD7124 code (factory gain, zero offset)
+				 *   ADC_CAL  - ADC_RAW with the EEPROM AD7124 gain/offset applied
+				 *   ADC_FILT - Trim7-2 of ADC_CAL, the only software filter
+				 *   RES_RAW  - ADC_FILT converted to ohm
+				 *   RES_OHM  - RES_RAW with the EEPROM application offset/gain
+				 * Do not emit the first six samples while the Trim7-2 window fills. */
+				int32_t adc_raw = AD7124.GetRawValue( ch );
+				int32_t adc_cal = tf_meas_apply_adc_cal( ch, adc_raw );
+				int32_t adc_filt;
+				if( !tf_meas_trim7_2( ch, adc_cal, &adc_filt ) ) continue;
+				float res_raw = Temp.ConvToRes( tf.meas.type, ( uint32_t )adc_filt,
+					AD7124.GetSamplePeriod( ch ) );
+				/* Apply the same channel/section EEPROM application offset and gain
+				 * used by the normal temperature path. */
+				Calib_Appl_st *app = ( SEN_RTD2X == tf.meas.type )
+					? Calib.data[ ch ].RTD2X : Calib.data[ ch ].RTD;
+				uint8_t section_count = ( SEN_RTD2X == tf.meas.type )
+					? CALIB_RTD_2X_SECTION : CALIB_RTD_SECTION;
+				uint8_t selected = section_count - 1u;
+				for( uint8_t i = 0; i < section_count; i++ )
+				{
+					if( adc_filt <= app[ i ].boundary )
+					{
+						selected = i;
+						break;
+					}
+				}
+				float resistance = ( res_raw - app[ selected ].offset )
+					* app[ selected ].gain;
+				float temp = Temp.ConvResToRTDTemp( resistance );
+				uint32_t adc_error = AD7124.GetError( ch );
+				uint32_t sensor_error = 0;
+				uint32_t valid;
+
+				/* Keep margin around the supported PT100 endpoints so normal
+				 * noise at -200 degC is not misclassified as a sensor fault. */
+				if( resistance < 10.0f ) sensor_error |= 0x01u;
+				if( resistance > 400.0f ) sensor_error |= 0x02u;
+				if( ( adc_raw <= 0 ) || ( adc_raw >= TF_ADC_CODE_MAX ) )
+					sensor_error |= 0x04u;
+
+				valid = ( ( 0u == adc_error ) && ( 0u == sensor_error ) ) ? 1u : 0u;
+				if( valid ) tf.meas.valid_count[ ch ]++;
+
+				test_func_emit(
+					"!MEAS SEQ=%lu TS_MS=%lu CH=%u TEMP_C=%.3f RES_OHM=%.3f RES_RAW=%.3f ADC_RAW=%ld ADC_CAL=%ld ADC_FILT=%ld VALID=%lu ADCERR=0x%06lX SENSORERR=0x%02lX STATE=MEASURE\n",
+					( unsigned long )tf.meas.seq,
+					( unsigned long )Temp.GetSampleTimestamp( ch ),
+					( unsigned int )( ch + 1u ),
+					temp, resistance, res_raw,
+					( long )adc_raw, ( long )adc_cal, ( long )adc_filt,
+					( unsigned long )valid,
+					( unsigned long )adc_error,
+					( unsigned long )sensor_error );
+			}
+
+			tf.meas.ready_mask &= ( uint8_t )~tf.meas.ch_mask;
+			AppTimer.Start( &tf_meas_timer, TF_MEAS_PERIOD );
+		}
+		else if( AppTimer.IsExpired( &tf_meas_timer ) )
+		{
+			AppTimer.Start( &tf_meas_timer, TF_MEAS_PERIOD );
+
+			for( uint8_t ch = 0; ch < TF_MEAS_CHANNELS; ch++ )
+			{
+				if( 0u == ( tf.meas.ch_mask & ( 1u << ch ) ) ) continue;
+
+				test_func_emit(
+					"!MEAS SEQ=0 TS_MS=%lu CH=%u TEMP_C=0.000 RES_OHM=0.000 RES_RAW=0.000 ADC_RAW=0 ADC_CAL=0 ADC_FILT=0 VALID=0 ADCERR=0x%06lX SENSORERR=0x00 STATE=SETTLING\n",
+					( unsigned long )HAL_GetTick(),
+					( unsigned int )( ch + 1u ),
+					( unsigned long )AD7124.GetError( ch ) );
+			}
+		}
+	}
+	else if( tf.meas.on && AppTimer.IsExpired( &tf_meas_timer ) )
 	{
 		AppTimer.Start( &tf_meas_timer, TF_MEAS_PERIOD );
 
 		for( int16_t ch = 0; ch < TF_MEAS_CHANNELS; ch++ )
 		{
+			if( 0u == ( tf.meas.ch_mask & ( 1u << ch ) ) ) continue;
+
 			float temp = tf_get_meas_temp( tf.meas.type, ch );
 			test_func_emit( "!MEAS CH=%d TEMP=%.3f\n", ch, temp );
 		}
@@ -2229,7 +2709,12 @@ static void tf_stream_task( void )
 		else if( AppTimer.IsExpired( &tf_cal_hb_timer ) )
 		{
 			AppTimer.Start( &tf_cal_hb_timer, TF_CAL_HB_PERIOD );
-			test_func_emit( "!CAL CH=%d STATE=RUN\n", tf.cal.ch );
+			test_func_emit( "!CAL CH=%d STATE=RUN GEN=%lu RAW=%ld ADCERR=0x%06lX VALID=%u\n",
+				tf.cal.ch,
+				( unsigned long )Temp.GetSampleGeneration( tf.cal.ch ),
+				( long )AD7124.GetRawValue( tf.cal.ch ),
+				( unsigned long )AD7124.GetError( tf.cal.ch ),
+				( unsigned int )Calib.status.vaild_raw_value );
 		}
 	}
 	else if( tf.cal.point_on )
@@ -2240,14 +2725,25 @@ static void tf_stream_task( void )
 		{
 			tf.cal.point_on = false;
 			Calib.status.On = 0;
-			tf_emit_cal_point_result( "<CAL POINT OK", tf.cal.point_type,
-				tf.cal.point_ch, tf.cal.point_idx );
+			if( CALIB_POINT_UNSTABLE == point_done )
+			{
+				tf_err( "CAL", TF_ERR_CAL_UNSTABLE );
+			}
+			else
+			{
+				tf_emit_cal_point_result( "<CAL POINT OK", tf.cal.point_type,
+					tf.cal.point_ch, tf.cal.point_idx );
+			}
 		}
 		else if( AppTimer.IsExpired( &tf_cal_hb_timer ) )
 		{
 			AppTimer.Start( &tf_cal_hb_timer, TF_CAL_HB_PERIOD );
-			test_func_emit( "!CAL CH=%d IDX=%d STATE=RUN\n",
-				tf.cal.point_ch, tf.cal.point_idx );
+			test_func_emit( "!CAL CH=%d IDX=%d STATE=RUN GEN=%lu RAW=%ld ADCERR=0x%06lX VALID=%u\n",
+				tf.cal.point_ch, tf.cal.point_idx,
+				( unsigned long )Temp.GetSampleGeneration( tf.cal.point_ch ),
+				( long )AD7124.GetRawValue( tf.cal.point_ch ),
+				( unsigned long )AD7124.GetError( tf.cal.point_ch ),
+				( unsigned int )Calib.status.vaild_raw_value );
 		}
 	}
 }
@@ -2266,6 +2762,25 @@ void TestFuncInit( void )
 }
 
 /******************************************************************************
+ * @brief Turn every ADC device back on once no test owns the ADC.
+ *        RAW-DIAG left the mask at 0 or at one device, which stops the
+ *        temperature reading that control uses.
+ *****************************************************************************/
+static void tf_adc_restore_if_idle( void )
+{
+	if( tf.meas.on ) return;
+	if( tf.cal.on || tf.cal.point_on || tf.cal.save_on || tf.cal.auto_on ) return;
+	if( Calib.status.On ) return;
+	if( ( TF_GET_IDLE != tf.get.state ) || tf.get.override_active ) return;
+	if( TF_RAW_IDLE != tf.raw.state ) return;
+
+	if( TF_ADC_ALL_DEVICES != AD7124.GetActiveDeviceMask() )
+	{
+		AD7124.SetActiveDeviceMask( TF_ADC_ALL_DEVICES );
+	}
+}
+
+/******************************************************************************
  * @brief Super-loop task. Replaces TerminalTask() when USE_LEGACY_TERMINAL
  *        is not defined.
  *****************************************************************************/
@@ -2277,14 +2792,32 @@ void TestFuncTask( void )
 		tf_log_scan_time_max = AppTimer.Scan_Time.Now;
 	}
 
+	/* GET/CAL/MEAS narrow the ADC mask; put it back when they are all done. */
+	tf_adc_restore_if_idle();
+
 	if( !CDC.IsConnected() )
 	{
 		CDC.Purge();
 		tf.session = false;
-		tf.meas.on = false;
 		tf.log.on = false;
 		AppTimer.Stop( &tf_log_timer );
+		if( tf.meas.on )
+		{
+			AD7124.SetActiveDeviceMask( 0 );
+			tf_meas_restore_calib();
+		}
+		tf.meas.on = false;
 		tf_pending_get_finish( !tf_control_run_is_active() );
+		tf.raw.state = TF_RAW_IDLE;
+		/* Same as CAL ABORT: release the exclusive channel. */
+		if( tf.cal.on )
+		{
+			Calib.Run( tf.cal.type, tf.cal.ch, ( char )0x1B );
+		}
+		if( tf.cal.point_on )
+		{
+			Calib.MeasurePoint( tf.cal.point_type, tf.cal.point_ch, tf.cal.point_idx, ( char )0x1B );
+		}
 		tf.cal.on = false;
 		tf.cal.point_on = false;
 		tf.cal.save_on = false;
@@ -2310,6 +2843,7 @@ void TestFuncTask( void )
 	AppTimer.Start( &tf_task_timer, TF_TASK_CYCLE_TIME );
 
 	tf_read_lines();
+	tf_raw_task();
 	tf_pending_get_task();
 	tf_stream_task();
 	tf_cal_save_task();

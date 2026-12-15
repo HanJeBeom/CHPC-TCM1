@@ -25,7 +25,6 @@
 #define EEPR_DEVICE_ID 0x51 // 50 <= 24xx02, 24xx04
 
 #define EEPR_I2C_TIMEOUT		100
-#define EEPR_READY_CHECK_PERIOD	1.0F
 
 /*****************************************************************************/
 /** DATATYPES ****************************************************************/
@@ -37,14 +36,12 @@
 
 static uint8_t eeprom_write( uint32_t dstAdd, void * wbuf, uint32_t len );
 static uint8_t eeprom_read( uint32_t srcAdd, void * rbuf, uint32_t len );
-static uint8_t eeprom_ensure_ready( void );
 
 /*****************************************************************************/
 /** LOCAL VARIABLES **********************************************************/
 /*****************************************************************************/
 
 static EEPR_Status_ut EEPR_Status;
-static AppTimerData_ut timerEepromReadyCheck = { .All = 0 };
 
 /*****************************************************************************/
 /** GLOBAL VARIABLES *********************************************************/
@@ -64,23 +61,6 @@ const EEPR_st EEPR =
 /*****************************************************************************/
 /** FUNCTION DEFINITIONS *****************************************************/
 /*****************************************************************************/
-
-static uint8_t eeprom_ensure_ready( void )
-{
-	if( EEPR.Status->initiated )
-	{
-		return HAL_OK;
-	}
-
-	if( HAL_OK == HAL_I2C_IsDeviceReady( I2C.PORT[ I2C_EEPR ]->Handle, EEPR_DEVICE_ID << 1, 3, 100 ) )
-	{
-		EEPR.Status->initiated = 1;
-		return HAL_OK;
-	}
-
-	EEPR.Status->initiated = 0;
-	return HAL_ERROR;
-}
 
 /******************************************************************************
  * @brief 
@@ -102,7 +82,7 @@ static uint8_t eeprom_write( uint32_t dstAdd, void * wbuf, uint32_t len )
 
 	if( dstAdd + len >= EEPR_MAX_SZ ) return ret_code;
 
-	if( HAL_OK != eeprom_ensure_ready() ) return ret_code;
+	if( !EEPR.Status->initiated ) return ret_code;
 
 	uint32_t tickstart = HAL_GetTick();
 
@@ -142,7 +122,7 @@ static uint8_t eeprom_read( uint32_t srcAdd, void * rbuf, uint32_t len )
 {
 	uint8_t ret_code = HAL_ERROR;
 
-	if( HAL_OK == eeprom_ensure_ready() )
+	if( EEPR.Status->initiated )
 	{
 		ret_code = HAL_I2C_Mem_Read( I2C.PORT[ I2C_EEPR ]->Handle, EEPR_DEVICE_ID << 1, srcAdd, I2C_MEMADD_SIZE_16BIT, rbuf, len, EEPR_I2C_TIMEOUT );
 	}
@@ -151,31 +131,14 @@ static uint8_t eeprom_read( uint32_t srcAdd, void * rbuf, uint32_t len )
 }
 
 /******************************************************************************
- * @brief 
- * 
+ * @brief Check the EEPROM once at boot. As in R01, if it does not answer here,
+ * it is not used until the next boot, so a late answer cannot overwrite the
+ * saved configuration with defaults.
  *****************************************************************************/
 void EepromInit( void )
 {
-	EEPR.Status->initiated = 0;
-	(void)eeprom_ensure_ready();
-	AppTimer.Start( &timerEepromReadyCheck, EEPR_READY_CHECK_PERIOD );
-}
-
-/******************************************************************************
- * @brief Retry EEPROM ready check every 1 second when boot-time init failed.
- *****************************************************************************/
-void EepromTask( void )
-{
-	if( EEPR.Status->initiated )
+	if( HAL_OK == HAL_I2C_IsDeviceReady( I2C.PORT[ I2C_EEPR ]->Handle, EEPR_DEVICE_ID << 1, 3, 100 ) )
 	{
-		return;
+		EEPR.Status->initiated = 1;
 	}
-
-	if( !AppTimer.IsExpired( &timerEepromReadyCheck ) )
-	{
-		return;
-	}
-
-	AppTimer.Start( &timerEepromReadyCheck, EEPR_READY_CHECK_PERIOD );
-	(void)eeprom_ensure_ready();
 }

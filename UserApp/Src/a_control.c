@@ -257,6 +257,7 @@ static void autotune_relay_method( control_loop_config_st *pCfg, control_loop_in
 
 static __RAM_FUNC void PID_instance_Init( pid_st *pPid, control_loop_config_st *pCfg );
 static __RAM_FUNC void PID_instance_UpdateGains( pid_st *pPid, control_loop_config_st const *pCfg );
+static __RAM_FUNC void PID_instance_UpdateSettings( pid_st *pPid, control_loop_config_st const *pCfg );
 static __RAM_FUNC float PID2DOF_Calculate_backward_euler( pid_st *pPID, float sp, float pv, cool_heat_mode_et cool_heat );
 static __RAM_FUNC float PID_core( pid_st *pPID, float sp, float pv, cool_heat_mode_et cool_heat, float Kp, float Ti, anti_windup_et aw );
 static __RAM_FUNC void PID_instance_Start( pid_st *pPid, float pv );
@@ -824,6 +825,8 @@ static __RAM_FUNC int16_t pid_calculation( control_loop_config_st *pCfg, control
 				/* Apply PB/Ti/Td written by the PLC without requiring CL Disable. */
 				PID_instance_UpdateGains( pPid, pCfg );
 			}
+			/* 출력 상하한, 제어 주기, 입력 필터 계수는 모든 제어기에 반영한다. */
+			PID_instance_UpdateSettings( pPid, pCfg );
 
 			PID_instance_Start( pPid, pv );
 
@@ -1811,6 +1814,30 @@ static __RAM_FUNC void PID_instance_UpdateGains( pid_st *pPid, control_loop_conf
 	pPid->b = ( 2.0f * pPid->lambda * pPid->Td ) / pPid->Ts;
 }
 
+/******************************************************************************
+ * @brief 운전 중 바뀐 출력 상하한, 제어 주기, 입력 필터 계수를 반영한다.
+ *        이전에는 정지 상태(PID_instance_Init)에서만 갱신되었다.
+ *        적분값, SV/PV 이력은 그대로 둔다.
+ ******************************************************************************/
+static __RAM_FUNC void PID_instance_UpdateSettings( pid_st *pPid, control_loop_config_st const *pCfg )
+{
+	if( !pPid || !pCfg ) return;
+
+	pPid->alpha = pCfg->InputFilterCoeff * MULTIPLY_PERCENT_TO_FLOAT;
+	pPid->Ts = ( ( pCfg->ControlPeriod < MIN_CONTROL_PERIOD ) ? MIN_CONTROL_PERIOD : pCfg->ControlPeriod ) * MULTIPLY_ms_TO_s;
+	pPid->u_min = pCfg->OutputMin * MULTIPLY_PERMIL_TO_FLOAT;
+	pPid->u_max = pCfg->OutputMax * MULTIPLY_PERMIL_TO_FLOAT;
+
+	/* Ts, alpha, Ti에 따라 정해지는 값도 다시 계산한다. */
+	float a = 2.0f * pPid->Ti / pPid->Ts;
+	pPid->b0 = 1.0f + ( 1.0f - pPid->alpha ) * a;
+	pPid->b1 = 1.0f - ( 1.0f - pPid->alpha ) * a;
+	pPid->c0 = 1.0f + a;
+	pPid->c1 = 1.0f - a;
+	pPid->p0 = ( 2.0f * pPid->Kp * pPid->Td ) / pPid->Ts;
+	pPid->b = ( 2.0f * pPid->lambda * pPid->Td ) / pPid->Ts;
+}
+
 static __RAM_FUNC float pid_calculation_ai_tustin( pid_st* pPid, float sp, float pv )
 {
 	// Setpoint filter
@@ -2169,7 +2196,7 @@ static void autotune_relay_method( control_loop_config_st *pCfg, control_loop_in
 			}
 			break;
 		case AT_CALCULATION:
-			pInst->MV = pCfg->OutputMin;
+			pInst->MV = pCfg->OutputMin * MULTIPLY_PERMIL_TO_FLOAT;	// 0.1 % 단위를 -1.0 ~ 1.0으로
 
 			float Kp = pInst->Autotune.Ku * 0.6f;
 			float Pb = 100.0f / Kp;
@@ -2220,7 +2247,7 @@ static int16_t onoff_calculation( control_loop_config_st *pCfg, control_loop_ins
 		MV = ( pCfg->CoolHeat == HEAT_CTRL_MODE ) ? pCfg->OutputMin : pCfg->OutputMax;
 	}
 
-	pInst->MV = MV;
+	pInst->MV = MV * MULTIPLY_PERMIL_TO_FLOAT;	// 0.1 % 단위를 -1.0 ~ 1.0으로
 
 	return MV;
 }

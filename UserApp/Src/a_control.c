@@ -645,13 +645,14 @@ static void control_loop_set_config( uint16_t data[ ], int loop_idx )
 	pCfg->SV = ( int32_t )( ( uint32_t )data[ 1 ] << 16 ) + data[ 0 ];
 	pCfg->SamplePeriod = data[ 3 ];
 	pCfg->ControlPeriod = data[ 4 ];
-	if( !pCfg->Enable )
-	{
-		pCfg->InputType = data[ 5 ];
-		pCfg->InputChannel = data[ 6 ];
-		pCfg->OutputType = data[ 7 ];
-		pCfg->OutputChannel = data[ 8 ];
-	}
+	/* 입력·출력 종류와 채널은 Enable 중에도 받는다.
+	 * 전에는 Enable=1이면 버려서, 부팅 때 EEPROM에서 Enable=1로 올라오면
+	 * PLC가 보낸 채널이 무시되고 PV, SMPS 상태가 안 읽혔다.
+	 * 출력이 바뀌면 OutputTask가 이전 출력을 먼저 멈추고 새 출력으로 바꾼다. */
+	pCfg->InputType = data[ 5 ];
+	pCfg->InputChannel = data[ 6 ];
+	pCfg->OutputType = data[ 7 ];
+	pCfg->OutputChannel = data[ 8 ];
 	pCfg->HighOverAlarm = data[ 9 ];
 	pCfg->LowUnderAlarm = data[ 10 ];
 	pCfg->OverCurrAlarm = data[ 11 ];
@@ -666,10 +667,7 @@ static void control_loop_set_config( uint16_t data[ ], int loop_idx )
 	pCfg->AutoTuneEnabled = data[ 20 ];
 	pCfg->OutputMax = data[ 21 ];
 	pCfg->OutputMin = data[ 22 ];
-	if( !pCfg->Enable )
-	{
-		pCfg->PWMFreq = data[ 23 ];
-	}
+	pCfg->PWMFreq = data[ 23 ];			// PWM 주파수 변경도 OutputTask가 처리한다.
 	pCfg->OutputDelay = data[ 24 ];
 	pCfg->ControlType = data[ 25 ];
 	pCfg->CoolHeat = data[ 26 ];

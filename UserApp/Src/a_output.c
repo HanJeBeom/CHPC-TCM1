@@ -310,6 +310,7 @@ uint16_t set_smps_status( output_et out_type, smps_func_et smps_func, uint16_t s
 void Reset_smps_comm( output_et out_type, uint8_t smps_id )
 {
 	if( out_type == OUT_NONE ) return;
+	if( smps_id >= MAX_SMPS_ID ) return;	// 채널이 범위 밖이면 명령 칸 밖에 쓰게 된다.
 
 	uint8_t idx = smps_id * 2;
 	SMPSCMD[ idx ].smps_type = out_type;
@@ -332,6 +333,8 @@ void Reset_smps_comm( output_et out_type, uint8_t smps_id )
  *****************************************************************************/
 static uint8_t make_smps_mbm_query( uint8_t smps_id, output_et out_type, smps_func_et smps_func, float MV, uint16_t leakagecurrent, uint16_t smps_status )
 {
+	if( smps_id >= MAX_SMPS_ID ) return 0;	// 채널이 범위 밖이면 명령 칸 밖에 쓰게 된다.
+
 	uint8_t idx = smps_id * 2;
 	
 	if( smps_func == SMPS_CMD_READ )

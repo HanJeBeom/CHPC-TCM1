@@ -111,7 +111,11 @@ void FaultCheckTask( void )
 		else
 		{
 			int smps_id = Controller.GetConfig( loop_idx )->OutputChannel;
-			if( Controller.GetConfig( loop_idx )->OutputType == OUT_SMPS_CHPP_8021 )
+			/* 채널이 범위 밖이면(예: -1) SMPS 표를 읽지 않는다. */
+			if( ( smps_id < 1 ) || ( smps_id >= MAX_SMPS_ID ) )
+			{
+			}
+			else if( Controller.GetConfig( loop_idx )->OutputType == OUT_SMPS_CHPP_8021 )
 			{
 				if( MBM_READ_DB[ smps_id ].Holdings[ MBM_HR_CHPP_8021_FAULT_STATUS_OF_SMPS ] )
 				{

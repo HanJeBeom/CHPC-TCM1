@@ -168,6 +168,12 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 			break;
 
 		case QUERY_TO_SLAVE:
+			/* 앞 회차의 늦은 응답이 남아 있으면 이번 응답으로 잘못 읽히므로 보내기 전에 비운다. */
+			for( int i = 0; i < 8; i++ )
+			{
+				if( UART.Read( UART_SMPS, rcvd_frame, sizeof( rcvd_frame ) ) <= 0 ) break;
+			}
+
 			rcvd_length = 0;
 			old_rcvd_length = 0;
 			rcvd_length = MBM.Query( 'R', SmpsCmd->smps_id, SmpsCmd->mbm_fcode, SmpsCmd->mbm_addr, SmpsCmd->mbm_qty, 0, 0, SmpsCmd->DBlock, query_frame );
@@ -224,7 +230,21 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 
 		case RX_PARSER:
 			memset( &modbus_rx, 0, sizeof( modbus_rx ) );
-			if( Modbus_ExCode_Normal == MBM.RxFrameCheck( 'R', rcvd_frame, rcvd_length, &modbus_rx ) )
+			if( Modbus_ExCode_Normal != MBM.RxFrameCheck( 'R', rcvd_frame, rcvd_length, &modbus_rx ) )
+			{
+				/* CRC 오류: 지금처럼 버린다. */
+			}
+			else if( ( modbus_rx.MBAP_Header.Unit_ID != SmpsCmd->smps_id )
+					 || ( modbus_rx.function_code != SmpsCmd->mbm_fcode ) )
+			{
+				/* 다른 SMPS의 응답이거나 다른 명령의 늦은 응답이면 버린다.
+				 * 받아들이면 다른 SMPS 칸에 값이 저장된다. 응답 없음으로 센다. */
+				if( SmpsCmd->smps_id < MAX_SMPS_ID )
+				{
+					smps_timeout_count[ SmpsCmd->smps_id ]++;
+				}
+			}
+			else
 			{
 				// Restart Comm. Warning timer when normal response frame received
 				AppTimer.Start( &timerCommTransactionTimeout, comm_fail_timeout );

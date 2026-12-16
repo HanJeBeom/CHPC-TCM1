@@ -163,7 +163,8 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 			AppTimer.Stop( &timerModbusFrame );
 			AppTimer.Stop( &timerTxWait );
 			AppTimer.Stop( &timerRecvTimeout );
-			AppTimer.Stop( &timerCommTransactionTimeout );
+			/* timerCommTransactionTimeout은 여기서 끄지 않는다. 정상 응답 때만 다시 시작해야
+			 * 응답이 60초 이상 없을 때 통신 실패 비트가 선다. */
 			stage = QUERY_TO_SLAVE;
 			break;
 

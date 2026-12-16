@@ -948,12 +948,23 @@ void OutputTask( void )
 	}
 	else
 	{
+		const output_et stop_type = output_cfg_valid[ ctrl_ch ] ? applied_output_type[ ctrl_ch ] : pCfg->OutputType;
+		const int8_t stop_ch = output_cfg_valid[ ctrl_ch ] ? applied_output_ch[ ctrl_ch ] : pCfg->OutputChannel;
+		/* 통신형 SMPS는 Disable 중에도 STOP과 상태 읽기를 계속 보낸다(양산 R00과 같음).
+		 * 한 번만 보내면 명령 칸이 차 있거나 응답이 없을 때 STOP이 누락되고, 상태값도 갱신되지 않는다.
+		 * 채널 0은 broadcast이므로 반복하지 않는다. */
+		const bool smps_comm = ( ( OUT_SMPS_CHPP_5521 == stop_type ) || ( OUT_SMPS_CHPP_8021 == stop_type )
+								 || ( OUT_SMPS_NHPP_2032 == stop_type ) || ( OUT_SMPS_NHPP_1531 == stop_type ) )
+							   && ( BRAODCAST_ID < stop_ch ) && ( stop_ch < MAX_SMPS_ID );
+
+		if( smps_comm )
+		{
+			funcSet_StartStop( stop_type, &OUTPUT[ ctrl_ch ] );
+		}
+
 		if( OUTPUT[ ctrl_ch ].Stop )
 		{
-			OUTPUT[ ctrl_ch ].Stop(
-					output_cfg_valid[ ctrl_ch ] ? applied_output_type[ ctrl_ch ] : pCfg->OutputType,
-					output_cfg_valid[ ctrl_ch ] ? applied_output_ch[ ctrl_ch ] : pCfg->OutputChannel,
-					pCfg );
+			OUTPUT[ ctrl_ch ].Stop( stop_type, stop_ch, pCfg );
 		}
 
 		OUTPUT[ ctrl_ch ].SetCfg = NULL;

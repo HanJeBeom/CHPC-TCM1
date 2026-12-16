@@ -1095,7 +1095,7 @@ static __RAM_FUNC void PID_instance_Start( pid_st *pPid, float pv )
  ******************************************************************************/
 static __RAM_FUNC float PID_production_calculate( pid_st *pPid, control_loop_config_st const *pCfg, control_loop_instance_st *pInst, float dt, float sp, float pv )
 {
-	const float Kp = pCfg->Pb ? ( 100.0f / ( pCfg->Pb * MULTIPLY_Pb_INT_TO_FLOAT ) ) : 0.0f;
+	const float Kp = pCfg->Pb ? ( 1.0f / ( pCfg->Pb * MULTIPLY_Pb_INT_TO_FLOAT ) ) : 0.0f;
 	const float Ti = pCfg->Ti * MULTIPLY_Ti_INT_TO_FLOAT;
 	const float Td = pCfg->Td * MULTIPLY_Td_INT_TO_FLOAT;
 	const float fOutputMax = pCfg->OutputMax * MULTIPLY_PERMIL_TO_FLOAT;
@@ -1677,7 +1677,7 @@ static void control_loop_get_diag( int loop_idx, controller_diag_st *diag )
 static __RAM_FUNC float pid_calculation_too_simple( control_loop_config_st *pCfg, control_loop_instance_st *pInst )
 {
 	const float dt = ( ( pCfg->ControlPeriod < MIN_CONTROL_PERIOD ) ? MIN_CONTROL_PERIOD : pCfg->ControlPeriod ) * MULTIPLY_ms_TO_s;
-	const float Kp = pCfg->Pb ? ( 100.0f / ( pCfg->Pb * MULTIPLY_Pb_INT_TO_FLOAT ) ) : 0.0f; // Kp = 100 / Pb
+	const float Kp = pCfg->Pb ? ( 1.0f / ( pCfg->Pb * MULTIPLY_Pb_INT_TO_FLOAT ) ) : 0.0f; // Kp = 1 / Pb (양산과 같음)
 	const float Ti_sec = pCfg->Ti * MULTIPLY_Ti_INT_TO_FLOAT;
 	const float Td_sec = pCfg->Td * MULTIPLY_Td_INT_TO_FLOAT;
 	const float Ki = (Ti_sec > 0.0f) ? (Kp / Ti_sec) : 0.0f; // Ki = Kp / Ti
@@ -1728,7 +1728,7 @@ static __RAM_FUNC float pid_calculation_too_simple( control_loop_config_st *pCfg
  ******************************************************************************/
 static __RAM_FUNC void PID_instance_Init( pid_st *pPid, control_loop_config_st *pCfg )
 {
-	pPid->Kp = pCfg->Pb ? ( 100.0f / ( pCfg->Pb * MULTIPLY_Pb_INT_TO_FLOAT ) ) : 0.0f; // Kp = 1 / Pb
+	pPid->Kp = pCfg->Pb ? ( 1.0f / ( pCfg->Pb * MULTIPLY_Pb_INT_TO_FLOAT ) ) : 0.0f; // Kp = 1 / Pb
 	pPid->Ti = pCfg->Ti * MULTIPLY_Ti_INT_TO_FLOAT;
 	pPid->Td = pCfg->Td * MULTIPLY_Td_INT_TO_FLOAT;
 	pPid->alpha = pCfg->InputFilterCoeff * MULTIPLY_PERCENT_TO_FLOAT;
@@ -1791,7 +1791,7 @@ static __RAM_FUNC void PID_instance_UpdateGains( pid_st *pPid, control_loop_conf
 {
 	if( !pPid || !pCfg ) return;
 
-	const float kp = pCfg->Pb ? ( 100.0f / ( pCfg->Pb * MULTIPLY_Pb_INT_TO_FLOAT ) ) : 0.0f;
+	const float kp = pCfg->Pb ? ( 1.0f / ( pCfg->Pb * MULTIPLY_Pb_INT_TO_FLOAT ) ) : 0.0f;
 	const float ti = pCfg->Ti * MULTIPLY_Ti_INT_TO_FLOAT;
 	const float td = pCfg->Td * MULTIPLY_Td_INT_TO_FLOAT;
 
@@ -1907,7 +1907,7 @@ static int16_t pid_calculation_old( control_loop_config_st *pCfg, control_loop_i
 			float fMV = 0.0f;
 			float SV = pCfg->SV * MULTIPLY_mK_TO_K;
 			const float PV = pInst->PV * MULTIPLY_mK_TO_K;
-			const float Kp = pCfg->Pb ? ( 100.0f / ( pCfg->Pb * MULTIPLY_Pb_INT_TO_FLOAT ) ) : 0.0f;
+			const float Kp = pCfg->Pb ? ( 1.0f / ( pCfg->Pb * MULTIPLY_Pb_INT_TO_FLOAT ) ) : 0.0f;
 			const float Ti = pCfg->Ti * MULTIPLY_Ti_INT_TO_FLOAT;
 			const float Td = pCfg->Td * MULTIPLY_Td_INT_TO_FLOAT;
 			const float fOutputMax = pCfg->OutputMax * MULTIPLY_PERMIL_TO_FLOAT;
@@ -2197,7 +2197,7 @@ static void autotune_relay_method( control_loop_config_st *pCfg, control_loop_in
 			pInst->MV = pCfg->OutputMin * MULTIPLY_PERMIL_TO_FLOAT;	// 0.1 % 단위를 -1.0 ~ 1.0으로
 
 			float Kp = pInst->Autotune.Ku * 0.6f;
-			float Pb = 100.0f / Kp;
+			float Pb = 1.0f / Kp;
 			float Ti = pInst->Autotune.Pu * 0.5f;
 			float Td = pInst->Autotune.Pu * 0.125f;
 

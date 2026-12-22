@@ -21,10 +21,10 @@
 /*****************************************************************************/
 /** MACRO DEFINITIONS ********************************************************/
 /*****************************************************************************/
-#define SysTick_Ext_gp								24												// 확장비트 위치
-#define SysTick_Ext_Inc_Val							( 1 << SysTick_Ext_gp )							// "SysTick"인터럽트 발생시 마다 증가하는 값
-
-#define SysTick_CVR_Max								( SysTick_Ext_Inc_Val - 1 )						// CVR : Current Value Register
+/* 시간 기준: DWT 사이클 카운터(CYCCNT, 32비트, SYSCLK 168 MHz → 약 25.6초마다 한 바퀴).
+ * SysTick은 FreeRTOS 틱으로 넘겼다. 한 바퀴 돌 때마다 상위 32비트를 올려 64비트로 쓴다.
+ * 한 바퀴 안에 한 번 이상 갱신되면 되므로, FreeRTOS 틱 훅(1 ms)에서 AppTimer_Tick_Handler()를 부른다. */
+#define DWT_Ext_Inc_Val								( 1ULL << 32 )									// CYCCNT 한 바퀴
 
 #define App_TickTocks_Max							0x3FFFFFFFFFFFFFFFULL							// 62bits
 #define App_TickTocks_Mask( ticktock )				( ticktock & App_TickTocks_Max )
@@ -34,7 +34,6 @@
 #define App_Timer_Status_bit_RunStop_bm				( 1 << App_Timer_Status_bit_RunStop_bp )
 #define App_Timer_Status_bit_Over_bm				( 1 << App_Timer_Status_bit_Over_bp )
 
-#define App_TickTocks_Update_OnDemand               // 앱타이머 동작 개시시, 설정시간 초과 확인시등 필요할 때 마다 "App_Timer.Clock.TickTocks"값을 최신 값으로 갱신.
 
 /*****************************************************************************/
 /** DATATYPES ****************************************************************/
@@ -83,26 +82,25 @@ AppTimer_t AppTimer =
 /*****************************************************************************/
 
 /******************************************************************************
- * @brief    Set configuration for Systick
+ * @brief    DWT 사이클 카운터를 켠다.
  *
- * @note     Reload Value Register 값을 최대값(0xFFFFFF)으로 설정
- * @note                 - ( 0xFFFFFF + 1 ) / 168MHz 주기로 인터럽트 발생 -> 99.86438ms
- * @note            ※ 인터럽트 마다 [AppTimer.Clock.TickTocks]를 [1 << 24]값 만큼 증가
+ * @note     디버거 없이도 TRCENA를 켜면 CYCCNT가 SYSCLK마다 1씩 오른다.
  *****************************************************************************/
 static void Set_Application_Timer( void )
 {
-	SysTick_Config( SysTick_LOAD_RELOAD_Msk + 1 );
+	CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+	DWT->CYCCNT = 0;
+	DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+	AppTimer.Clock.TickTocks = 0;
 }
 
 /******************************************************************************
- * @brief       Update_Current_TickTocks
- * @details     1. "AppTimer.Clock.TickTocks" + SysTick_CVR
- *                  - SysTick, that counts down from the reload value to zero
- *
- * @param
- * @return
+ * @brief       현재 시각(64비트 사이클)을 갱신하고 돌려준다.
+ * @details     하위 32비트 = CYCCNT. CYCCNT가 앞 값보다 작으면 한 바퀴 돈 것이므로 상위를 올린다.
+ *              여러 태스크와 틱 인터럽트가 같이 부르므로 인터럽트를 막고 읽고 쓴다.
+ *              돌려준 값을 쓰면 64비트 값을 두 번에 나눠 읽다가 바뀌는 일이 없다.
  *****************************************************************************/
-static void Update_Current_TickTocks( void )
+static uint64_t app_timer_now( void )
 {
 	uint32_t prim = __get_PRIMASK();
 
@@ -110,13 +108,13 @@ static void Update_Current_TickTocks( void )
 	__DMB();
 
 	uint64_t ticktocks = AppTimer.Clock.TickTocks;
-	ticktocks &= ~SysTick_CVR_Max;
-	ticktocks |= ~SysTick->VAL & SysTick_CVR_Max;
-	/*
-	 이 시점에서 SysTick->VAL 값이 '0' 이라면!
-	 즉  SysTick->CTRL 레지스터의 "COUNTFLAG" 비트가 '1'로 SysTick 인터럽트가 펜딩 상태가 되면!
-	 "Enable_global_interrupt()" 실행 후 "AppTimer.Clock.TickTocks" 값이 바로 업데이트 됨.
-	 */
+	uint32_t cyccnt = DWT->CYCCNT;
+
+	if( cyccnt < ( uint32_t )ticktocks )
+	{
+		ticktocks += DWT_Ext_Inc_Val;
+	}
+	ticktocks = ( ticktocks & ~0xFFFFFFFFULL ) | cyccnt;
 	AppTimer.Clock.TickTocks = ticktocks;
 
 	if( !prim )
@@ -124,6 +122,17 @@ static void Update_Current_TickTocks( void )
 		__DMB();
 		__enable_irq();
 	}
+
+	return ticktocks;
+}
+
+/******************************************************************************
+ * @brief       Update_Current_TickTocks
+ * @details     "AppTimer.Clock.TickTocks"를 현재 값으로 갱신한다.
+ *****************************************************************************/
+static void Update_Current_TickTocks( void )
+{
+	( void )app_timer_now();
 }
 
 /******************************************************************************
@@ -139,12 +148,9 @@ static void App_Timer_Run_Stop( AppTimerData_ut *Timer, int Command, float Set_T
 {
 	if( Command == 'R' )  // Run
 	{
-#if defined( App_TickTocks_Update_OnDemand )
-		Update_Current_TickTocks();
-#endif
 		//uint64_t systicks = ( uint64_t )( Set_Time *  sysclk_get_cpu_hz());  //(float)sysclk_get_cpu_hz());
 		uint64_t systicks = ( uint64_t )( Set_Time * HAL_RCC_GetSysClockFreq() );
-		Timer->bit.Ticks = AppTimer.Clock.TickTocks + systicks;
+		Timer->bit.Ticks = app_timer_now() + systicks;
 		Timer->bit.Over_Flag = 0;
 		Timer->bit.Run_Flag = 1;
 	}
@@ -180,11 +186,7 @@ static uint32_t App_Timer_Query_Over( AppTimerData_ut *Timer )
 {
 	if( Timer ) //&& !Timer->bit.Over_Flag )
 	{
-#if defined( App_TickTocks_Update_OnDemand )
-		Update_Current_TickTocks();
-#endif
-
-		if( AppTimer.Clock.TickTocks >= App_TickTocks_Mask( Timer->All ) )
+		if( app_timer_now() >= App_TickTocks_Mask( Timer->All ) )
 		{
 			Timer->bit.Over_Flag = 1;
 		}
@@ -252,11 +254,8 @@ static void app_timer_start( AppTimerData_ut *Timer, float Set_Time )
 {
 	if( Timer )
 	{
-#if defined( App_TickTocks_Update_OnDemand )
-		Update_Current_TickTocks();
-#endif
 		uint64_t systicks = ( uint64_t )( Set_Time * HAL_RCC_GetSysClockFreq() );
-		Timer->bit.Ticks = AppTimer.Clock.TickTocks + systicks;
+		Timer->bit.Ticks = app_timer_now() + systicks;
 		Timer->bit.Over_Flag = 0;
 		Timer->bit.Run_Flag = 1;
 	}
@@ -286,14 +285,13 @@ static void app_timer_stop( AppTimerData_ut *Timer )
  *****************************************************************************/
 static void App_Timer_Delay( float Delay_Time )
 {
-	static AppTimerData_ut Timer_Delay;
+	/* 여러 태스크가 부를 수 있으므로 태스크마다 따로 쓰도록 static이 아닌 지역 변수로 둔다. */
+	AppTimerData_ut Timer_Delay = { .All = 0 };
 	volatile uint32_t Timer_Return;
 
-	Update_Current_TickTocks();
 	App_Timer_Control( &Timer_Delay, 'R', Delay_Time );
 	do
 	{
-		Update_Current_TickTocks();
 		Timer_Return = App_Timer_Query_Over( &Timer_Delay );
 	} while( !Timer_Return );
 	App_Timer_Control( &Timer_Delay, 'S', 0.0F );
@@ -306,8 +304,7 @@ static void App_Timer_Delay( float Delay_Time )
  *****************************************************************************/
 static float App_Timer_GetCurrentSecs( void )
 {
-	Update_Current_TickTocks();
-	return AppTimer.Clock.TickTocks / ( float )HAL_RCC_GetSysClockFreq();
+	return app_timer_now() / ( float )HAL_RCC_GetSysClockFreq();
 }
 
 /******************************************************************************
@@ -346,10 +343,8 @@ static void App_Timer_Update_Clock_Service( void )
  *****************************************************************************/
 static void App_Timer_Update_Scan_Time( bool update )
 {
-	uint64_t ticktocks;
+	uint64_t ticktocks = app_timer_now();
 
-	Update_Current_TickTocks();
-	ticktocks = AppTimer.Clock.TickTocks;
 	if( update )
 	{
 		// 스캔시간 계산
@@ -374,22 +369,12 @@ static void App_Timer_Update_Scan_Time( bool update )
 
 /******************************************************************************
  * @brief       AppTimer_Tick_Handler
- * @details     Tick handler
- *              It must be called by SysTick Handler
- *
- * @param
- * @return
+ * @details     CYCCNT 한 바퀴(약 25.6초)를 놓치지 않도록 주기적으로 불러야 한다.
+ *              FreeRTOS 틱 훅(vApplicationTickHook, 1 ms)에서 부른다.
  *****************************************************************************/
 void AppTimer_Tick_Handler( void )
 {
-	uint64_t ticktocks = AppTimer.Clock.TickTocks;
-
-	ticktocks &= ~SysTick_CVR_Max;
-	ticktocks |= ~SysTick->VAL & SysTick_CVR_Max;
-	ticktocks += SysTick_Ext_Inc_Val;
-	AppTimer.Clock.TickTocks = ticktocks;
-
-	SysTick->CTRL;  // Clear "COUNTFLAG"
+	Update_Current_TickTocks();
 }
 
 /******************************************************************************

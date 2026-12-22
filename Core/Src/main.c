@@ -155,15 +155,17 @@ int main(void)
   MX_IWDG_Init();
   /* USER CODE BEGIN 2 */
   UserApplication_Init();
+  HAL_IWDG_Refresh( &hiwdg );
+
+  /* FreeRTOS 태스크를 만들고 스케줄러를 시작한다. 돌아오지 않는다.
+   * IWDG 갱신은 wdg 태스크가 한다 (a_appl.c). */
+  UserApplication_Start();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    HAL_IWDG_Refresh( &hiwdg );
-
-    UserApplication();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */

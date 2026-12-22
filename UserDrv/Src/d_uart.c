@@ -477,10 +477,17 @@ uint32_t UartTimedOut( UART_PORT_et port, uint32_t timeout )
  *****************************************************************************/
 int32_t UART_Read( UART_PORT_et port, uint8_t *buf, int32_t length )
 {
-	const UART_Instance_st * uart = UART.PORT[ port ];
+	UART_Instance_st * uart = UART.PORT[ port ];
 
 	uint8_t word_length = 0;
 	uint16_t read_cnt = 0;
+
+#if UART_RX_MODE == UART_DMA
+	/* 읽기 전에 DMA 버퍼에 들어온 바이트를 먼저 옮긴다.
+	 * UartRxTask만 기다리면 포트마다 2 ms에 한 번 갱신되어,
+	 * Modbus 프레임 끝 판단(약 1.7~2.2 ms 무수신)이 수신 중인 프레임을 끊을 수 있다. */
+	check_rxdma_buffer( uart );
+#endif
 
 	read_cnt = Ring.Get( uart->rxq, buf, length );
 

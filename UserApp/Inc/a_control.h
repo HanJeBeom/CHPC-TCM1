@@ -110,6 +110,7 @@ typedef struct controller_struct_Tag
 /*****************************************************************************/
 
 void ControllerTaskInit( void );
+bool ControllerSmpsMvReady( uint8_t smps_id );
 void ControllerTask( void ) __attribute__((long_call, section(".RamFunc")));    // for fast RamFunc
 
 /*****************************************************************************/

@@ -32,10 +32,10 @@ extern "C" {
 #define MIN_CONTROL_PERIOD 50
 
 /* Control types the PLC may select. */
-#define CONTROL_TYPE_IS_VALID( type )	( ( type ) <= CTRL_BYPASS )
+#define CONTROL_TYPE_IS_VALID( type )	( ( type ) <= CTRL_PID_LAG )
 
 /* Control types that need PB, Ti or Td from the PLC. CTRL_PI_ADAPTIVE decides its own gains. */
-#define CONTROL_TYPE_USES_PLC_GAIN( type )	( ( ( type ) < CTRL_ONOFF ) && ( ( type ) != CTRL_PI_ADAPTIVE ) )
+#define CONTROL_TYPE_USES_PLC_GAIN( type )	( ( ( type ) < CTRL_ONOFF && ( type ) != CTRL_PI_ADAPTIVE ) || ( type ) == CTRL_PID_LAG )
 
 /*****************************************************************************/
 /** DATATYPES ****************************************************************/
@@ -75,9 +75,9 @@ typedef struct controller_diag_Tag
 {
 	float AppliedKp;     // Kp used by the last calculation (per-unit MV / degC)
 	float AppliedTi;     // Ti used by the last calculation (sec)
-	float EstGain;       // CTRL_PI_ADAPTIVE: estimated plant gain (degC / per-unit MV)
-	float EstTau;        // CTRL_PI_ADAPTIVE: estimated plant time constant (sec)
-	uint16_t EstState;   // CTRL_PI_ADAPTIVE: last estimator result ( adaptive_state_et )
+	float EstGain;       // Type 10: plant gain. Type 15: lag pole time constant (s).
+	float EstTau;        // Type 10: plant time constant. Type 15: observed period (s).
+	uint16_t EstState;   // Estimator state for the selected control type.
 
 	float SvRef;         // Setpoint used by the last calculation (degC)
 	float PTerm;         // Proportional term of the last calculation (per-unit MV)
@@ -110,6 +110,7 @@ typedef struct controller_struct_Tag
 /*****************************************************************************/
 
 void ControllerTaskInit( void );
+bool ControllerSmpsMvReady( uint8_t smps_id );
 void ControllerTask( void ) __attribute__((long_call, section(".RamFunc")));    // for fast RamFunc
 
 /*****************************************************************************/

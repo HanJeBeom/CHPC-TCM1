@@ -102,6 +102,12 @@ static __RAM_FUNC uint8_t stop_smps_analog( output_et out_type, int8_t out_ch, .
 smps_cmd_st SMPSCMD[ MAX_SMPS_CMD ];			// read, write
 static output_st OUTPUT[ MAX_CONTROL_LOOP ];
 
+/* 루프별로 실제 적용된 출력 설정. OutputSmpsPrepareWrite()도 쓰므로 파일 범위에 둔다. */
+static uint8_t output_cfg_valid[ MAX_CONTROL_LOOP ] = { 0 };
+static output_et applied_output_type[ MAX_CONTROL_LOOP ] = { OUT_NONE };
+static int8_t applied_output_ch[ MAX_CONTROL_LOOP ] = { 0 };
+static uint16_t applied_pwm_freq[ MAX_CONTROL_LOOP ] = { 0 };
+
 /*****************************************************************************/
 /** FUNCTION DEFINITIONS *****************************************************/
 /*****************************************************************************/
@@ -312,7 +318,7 @@ void Reset_smps_comm( output_et out_type, uint8_t smps_id )
 	if( out_type == OUT_NONE ) return;
 	if( smps_id >= MAX_SMPS_ID ) return;	// 채널이 범위 밖이면 명령 칸 밖에 쓰게 된다.
 
-	uint8_t idx = smps_id * 2;
+	uint8_t idx = SMPS_WRITE_SLOT( smps_id );
 	SMPSCMD[ idx ].smps_type = out_type;
 	SMPSCMD[ idx ].smps_id = smps_id;
 	SMPSCMD[ idx ].smps_func = SMPS_CMD_RESET;
@@ -335,12 +341,12 @@ static uint8_t make_smps_mbm_query( uint8_t smps_id, output_et out_type, smps_fu
 {
 	if( smps_id >= MAX_SMPS_ID ) return 0;	// 채널이 범위 밖이면 명령 칸 밖에 쓰게 된다.
 
-	uint8_t idx = smps_id * 2;
-	
+	uint8_t idx = SMPS_WRITE_SLOT( smps_id );
+
 	if( smps_func == SMPS_CMD_READ )
 	{
 		if ( smps_id == BRAODCAST_ID ) return 0;
-		idx = smps_id * 2 + 1;
+		idx = SMPS_READ_SLOT( smps_id );
 	}
 
 	if( SMPSCMD[ idx ].smps_func == SMPS_CMD_NONE )
@@ -892,10 +898,6 @@ static void funcSet_Run( output_et type, output_st* pOut )
 void OutputTask( void )
 {
 	static uint8_t ctrl_ch = 0;
-	static uint8_t output_cfg_valid[ MAX_CONTROL_LOOP ] = { 0 };
-	static output_et applied_output_type[ MAX_CONTROL_LOOP ] = { OUT_NONE };
-	static int8_t applied_output_ch[ MAX_CONTROL_LOOP ] = { 0 };
-	static uint16_t applied_pwm_freq[ MAX_CONTROL_LOOP ] = { 0 };
 	const control_loop_config_st * const pCfg = Controller.GetConfig( ctrl_ch );
 	uint8_t cfg_changed = output_cfg_valid[ ctrl_ch ]
 			&& ( ( applied_output_type[ ctrl_ch ] != pCfg->OutputType )
@@ -975,4 +977,44 @@ void OutputTask( void )
 	}
 
 	TICK_UP( ctrl_ch, MAX_CONTROL_LOOP );
+}
+
+/******************************************************************************
+ * @brief SMPS 쓰기를 보내기 직전에 통신(a_mbmaster.c)이 부른다.
+ *        이 SMPS를 출력으로 쓰는 루프의 최신 MV로 쓰기 칸의 전력 값을 다시 채운다.
+ *        칸을 채운 뒤 보내기까지 다른 명령이 먼저 오가므로, 그 사이 계산된 MV를 반영하기 위해서다.
+ *
+ * @param smps_id SMPS 국번 (1 ~ MAX_SMPS_ID - 1)
+ * @return 1: 보내도 됨 (MV가 이 SMPS의 최신 읽기 응답으로 계산됨, 또는 동기 대상 아님)
+ *         0: 제어기가 최신 읽기 응답으로 아직 계산하지 않음
+ *****************************************************************************/
+uint8_t OutputSmpsPrepareWrite( uint8_t smps_id )
+{
+	if( ( smps_id <= BRAODCAST_ID ) || ( smps_id >= MAX_SMPS_ID ) ) return 1;
+
+	smps_cmd_st * const pCmd = &SMPSCMD[ SMPS_WRITE_SLOT( smps_id ) ];
+
+	/* RUN, STOP, RESET은 그대로 보낸다. */
+	if( SMPS_CMD_WRITE != pCmd->smps_func ) return 1;
+
+	for( int ch = 0; ch < MAX_CONTROL_LOOP; ch++ )
+	{
+		if( !output_cfg_valid[ ch ] ) continue;
+		if( applied_output_ch[ ch ] != ( int8_t )smps_id ) continue;
+		if( OUTPUT[ ch ].Run != run_smps_comm ) continue;
+
+		const control_loop_config_st * const pCfg = Controller.GetConfig( ch );
+		if( !pCfg->Enable ) continue;
+
+		float mv = Controller.GetMV( ch );
+		if( CTRL_PID_PROD == pCfg->ControlType )
+		{
+			mv = smps_mv_r00_transfer( mv );
+		}
+		pCmd->DBlock->Holdings[ pCmd->mbm_addr ] = cal_smps_mv( applied_output_type[ ch ], mv );
+
+		return ControllerSmpsMvReady( smps_id ) ? 1 : 0;
+	}
+
+	return 1;
 }

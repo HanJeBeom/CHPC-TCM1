@@ -22,9 +22,14 @@
 /** MACRO DEFINITIONS ********************************************************/
 /*****************************************************************************/
 
-#define TX_WAIT_DELAY 0.05f
+#define SMPS_REPLY_GAP_SEC 0.010f   // 정상 응답 처리 후 다음 요청까지 대기
+#define SMPS_GUARD_SEC     0.050f   // 브로드캐스트 또는 응답 검증 실패 시 기존 간격 유지
 //#define RECEIVE_TIMEOUT 2.0f  // 장석주D 요청 (정성민B) 2025-09-09
 #define RECEIVE_TIMEOUT 0.5f
+
+/* 제어기 동기: SMPS 쓰기는 이 SMPS의 최신 읽기 응답으로 계산한 MV가 나올 때까지 기다린다.
+ * 보통 1~2 ms 안에 준비된다. 이 시간이 지나면 그때 MV로 보낸다. */
+#define SYNC_WRITE_WAIT_MAX 0.1f
 
 #define COMM_FAIL_TIME_DEFAULT 10.0f
 #define COMM_FAIL_TIME_MIN 10.0f
@@ -65,6 +70,8 @@ static uint32_t smps_last_read_tick_ms[ MAX_SMPS_ID ];
 static uint8_t smps_has_read[ MAX_SMPS_ID ];
 static uint32_t smps_write_sequence[ MAX_SMPS_ID ];
 static uint32_t smps_timeout_count[ MAX_SMPS_ID ];
+static uint8_t smps_last_read_failed[ MAX_SMPS_ID ];	// 마지막 읽기가 응답 없음/오류였으면 1 (쓰기 동기 대기를 건너뜀)
+static AppTimerData_ut timerSyncWrite = { .All = 0 };	// 쓰기 동기 대기. 한 번에 칸 하나만 처리하므로 하나면 된다
 
 /*****************************************************************************/
 /** GLOBAL VARIABLES *********************************************************/
@@ -133,6 +140,8 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 	uint16_t old_rcvd_length = SmpsCmd->old_rcvd_length;
 	Modbus_Rx_st modbus_rx = SmpsCmd->modbus_rx;
 	mbm_status_et mbm_status = MBM_NOT_COMPLETED;
+	uint8_t read_ok = 0;
+	float tx_wait_delay = SMPS_GUARD_SEC;
 	enum { MBM_INIT, QUERY_TO_SLAVE, RX_WAIT, RX_PARSER, TX_WAIT } stage = SmpsCmd->mbm_stage;
 
 	float comm_fail_timeout = 60.0f;
@@ -169,6 +178,28 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 			break;
 
 		case QUERY_TO_SLAVE:
+			/* 제어기 동기: 쓰기 직전에 최신 MV로 전력 값을 다시 채운다.
+			 * 방금 받은 읽기 응답으로 아직 계산 전이면 계산될 때까지 기다린다(최대 SYNC_WRITE_WAIT_MAX).
+			 * 마지막 읽기가 실패했으면 기다릴 응답이 없으므로 바로 보낸다. */
+			if( ( SMPS_CMD_WRITE == SmpsCmd->smps_func )
+				&& ( BRAODCAST_ID < SmpsCmd->smps_id ) && ( SmpsCmd->smps_id < MAX_SMPS_ID ) )
+			{
+				const uint8_t mv_ready = OutputSmpsPrepareWrite( SmpsCmd->smps_id );
+
+				if( !mv_ready && !smps_last_read_failed[ SmpsCmd->smps_id ] )
+				{
+					if( !AppTimer.IsRun( &timerSyncWrite ) )
+					{
+						AppTimer.Start( &timerSyncWrite, SYNC_WRITE_WAIT_MAX );
+					}
+					if( !AppTimer.IsExpired( &timerSyncWrite ) )
+					{
+						break;
+					}
+				}
+				AppTimer.Stop( &timerSyncWrite );
+			}
+
 			/* 앞 회차의 늦은 응답이 남아 있으면 이번 응답으로 잘못 읽히므로 보내기 전에 비운다. */
 			for( int i = 0; i < 8; i++ )
 			{
@@ -188,7 +219,7 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 
 			if( SmpsCmd->smps_id == 0 )
 			{
-				AppTimer.Start( &timerTxWait, TX_WAIT_DELAY );
+				AppTimer.Start( &timerTxWait, SMPS_GUARD_SEC );
 				stage = TX_WAIT;
 			}
 			else
@@ -224,6 +255,11 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 			{
 				AppTimer.Stop( &timerRecvTimeout );
 
+				if( ( SMPS_CMD_READ == SmpsCmd->smps_func ) && ( SmpsCmd->smps_id < MAX_SMPS_ID ) )
+				{
+					smps_last_read_failed[ SmpsCmd->smps_id ] = 1;
+				}
+
 				mbm_status = MBM_TIMEOUT;
 				stage = MBM_INIT;
 			}
@@ -247,6 +283,7 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 			}
 			else
 			{
+				tx_wait_delay = SMPS_REPLY_GAP_SEC;
 				// Restart Comm. Warning timer when normal response frame received
 				AppTimer.Start( &timerCommTransactionTimeout, comm_fail_timeout );
 				modbus_rx.starting_address_read = SmpsCmd->mbm_addr;
@@ -260,6 +297,7 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 					smps_read_sequence[ SmpsCmd->smps_id ]++;
 					smps_last_read_tick_ms[ SmpsCmd->smps_id ] = HAL_GetTick();
 					smps_has_read[ SmpsCmd->smps_id ] = 1;
+					read_ok = 1;
 				}
 				if( ( Modbus_FunCode_Preset_Multiple_Reg == modbus_rx.function_code )
 					&& ( SmpsCmd->smps_id < MAX_SMPS_ID ) )
@@ -268,7 +306,12 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 				}
 			}
 
-			AppTimer.Start( &timerTxWait, TX_WAIT_DELAY );
+			if( ( SMPS_CMD_READ == SmpsCmd->smps_func ) && ( SmpsCmd->smps_id < MAX_SMPS_ID ) )
+			{
+				smps_last_read_failed[ SmpsCmd->smps_id ] = read_ok ? 0 : 1;
+			}
+
+			AppTimer.Start( &timerTxWait, tx_wait_delay );
 			stage = TX_WAIT;
 			break;
 
@@ -343,6 +386,13 @@ void ModbusMasterTask( void )
 {
 	static uint8_t cmd_idx = 0;
 
+	/* 빈 칸은 한 번에 건너뛴다. 이 함수는 제어 태스크에서 1 ms마다 불리므로
+	 * 빈 칸마다 한 번씩 넘기면 32칸을 한 바퀴 도는 데만 약 30 ms가 더 걸린다. */
+	for( int i = 0; ( i < MAX_SMPS_CMD ) && ( SMPSCMD[ cmd_idx ].smps_func == SMPS_CMD_NONE ); i++ )
+	{
+		TICK_UP( cmd_idx, MAX_SMPS_CMD );
+	}
+
 	if( SMPSCMD[ cmd_idx ].smps_func != SMPS_CMD_NONE )
 	{
 		mbm_status_et status = MBM_NOT_COMPLETED;
@@ -365,9 +415,5 @@ void ModbusMasterTask( void )
 		default:
 			break;
 		}
-	}
-	else
-	{
-		TICK_UP( cmd_idx, MAX_SMPS_CMD );
 	}
 }

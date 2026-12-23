@@ -13,6 +13,7 @@
 /** INCLUDES *****************************************************************/
 /*****************************************************************************/
 #include "UserApp.h"
+#include "a_phase_lag.h"
 
 /*****************************************************************************/
 /** MACRO DEFINITIONS ********************************************************/
@@ -38,6 +39,12 @@
 #define MULTIPLY_SatI_INT_TO_FLOAT 0.001f
 
 #define ERROR_VALUE_I_TERM_WINDING 40.0f
+
+/* SMPS 통신 동기. 통신형 SMPS 출력 루프는 ControlPeriod 대신 SMPS 읽기 응답마다 계산한다.
+ * 통신이 빨라지면 제어 주기도 그만큼 빨라진다. dt는 실제로 잰 응답 간격이다. */
+#define SYNC_DT_MIN_SEC		0.005f		// dt 하한 (0으로 나누기 방지)
+#define SYNC_DT_MAX_SEC		1.0f		// dt 상한. 응답이 끊겼다 다시 오면 적분이 한 번에 커지지 않게 한다
+#define SYNC_FALLBACK_MS	1000U		// 읽기 응답이 이 시간 동안 없으면 응답 없이도 계산한다
 
 /* CTRL_PI_SV_RATE. Provisional value: replace after measuring the plant rise rate. */
 #define SV_RATE_DEGC_PER_SEC 0.5f
@@ -118,6 +125,10 @@ typedef struct control_loop_instance_Tag
 	uint32_t EnableSeq;
 	int8_t LastMvSign;
 	bool MvOverridden;
+	/* SMPS 통신 동기. 통신형 SMPS 출력이면 SMPS 읽기 응답이 올 때마다 한 번 계산한다. */
+	uint32_t MvReadSeq;			// MV가 반영한 SMPS 읽기 응답 번호 (ModbusMasterGetReadSequence)
+	uint32_t SyncLastTick;		// 마지막으로 읽기 응답을 받아 간 시각 (ms, HAL_GetTick)
+	float SyncDt;				// 마지막 계산에 쓴 실제 주기 (s)
 	struct
 	{
 		float Ku;
@@ -234,6 +245,8 @@ typedef struct {
 	// Values of the last calculation, for logging
 	float AppliedKp, AppliedTi;
 	float SvRef, PTerm, ITerm, DTerm, MvCalc;
+
+	phase_lag_st Lag;  // ControlType 15, independent per loop
 } pid_st;
 
 
@@ -253,14 +266,18 @@ static __RAM_FUNC int32_t get_temperature( control_loop_config_st *pCfg, int loo
 static __RAM_FUNC int16_t pid_calculation( control_loop_config_st *pCfg, control_loop_instance_st *pInst );     // for fast run
 static __RAM_FUNC int16_t onoff_calculation( control_loop_config_st *pCfg, control_loop_instance_st *pInst );   // for fast run
 static void autotune_relay_method( control_loop_config_st *pCfg, control_loop_instance_st *pInst );
+static __RAM_FUNC void controller_loop_step( int loop_idx );
+static __RAM_FUNC bool loop_uses_smps_sync( control_loop_config_st const *pCfg );
+static __RAM_FUNC bool sync_take_new_read( control_loop_config_st const *pCfg, control_loop_instance_st *pInst, float *dt );
 
 
 static __RAM_FUNC void PID_instance_Init( pid_st *pPid, control_loop_config_st *pCfg );
 static __RAM_FUNC void PID_instance_UpdateGains( pid_st *pPid, control_loop_config_st const *pCfg );
-static __RAM_FUNC void PID_instance_UpdateSettings( pid_st *pPid, control_loop_config_st const *pCfg );
+static __RAM_FUNC void PID_instance_UpdateSettings( pid_st *pPid, control_loop_config_st const *pCfg, float Ts );
 static __RAM_FUNC float PID2DOF_Calculate_backward_euler( pid_st *pPID, float sp, float pv, cool_heat_mode_et cool_heat );
 static __RAM_FUNC float PID_core( pid_st *pPID, float sp, float pv, cool_heat_mode_et cool_heat, float Kp, float Ti, anti_windup_et aw );
 static __RAM_FUNC void PID_instance_Start( pid_st *pPid, float pv );
+static __RAM_FUNC float PID_lag_calculate( pid_st *pPid, control_loop_config_st const *pCfg, control_loop_instance_st *pInst, float sp, float pv );
 static __RAM_FUNC float PID_production_calculate( pid_st *pPid, control_loop_config_st const *pCfg, control_loop_instance_st *pInst, float dt, float sp, float pv );
 static __RAM_FUNC float PI_sv_rate_calculate( pid_st *pPid, float sp, float pv, cool_heat_mode_et cool_heat );
 static __RAM_FUNC float gs_interpolate( float const points[ GS_POINT_COUNT ], float const table[ GS_POINT_COUNT ], float x );
@@ -430,17 +447,118 @@ void ControllerTaskInit( void )
 
 /******************************************************************************
  * @fn void ControllerTask(void)
- * @brief
- *
+ * @brief 한 번에 루프 하나씩 차례로 처리한다.
+ *        통신형 SMPS 출력 루프는 SMPS 읽기 응답이 새로 왔으면 차례를 기다리지 않고 바로 처리한다.
+ *        그래야 읽기 응답 직후 계산한 MV가 바로 다음 쓰기로 나간다.
  *****************************************************************************/
 void ControllerTask( void )
 {
+	const int rr_idx = loop_idx;
+
+	controller_loop_step( rr_idx );
+	TICK_UP( loop_idx, MAX_CONTROL_LOOP );
+
+	for( int idx = 0; idx < MAX_CONTROL_LOOP; idx++ )
+	{
+		if( idx == rr_idx ) continue;
+
+		control_loop_config_st const *pCfg = &ControllerVars.Cfg[ idx ];
+		if( loop_uses_smps_sync( pCfg )
+			&& ( ModbusMasterGetReadSequence( pCfg->OutputChannel ) != ControllerVars.Inst[ idx ].MvReadSeq ) )
+		{
+			controller_loop_step( idx );
+		}
+	}
+}
+
+/******************************************************************************
+ * @brief 통신형 SMPS로 출력하는 루프인지 (제어 계산을 SMPS 통신에 맞추는 대상)
+ *****************************************************************************/
+static bool loop_uses_smps_sync( control_loop_config_st const *pCfg )
+{
+	switch( pCfg->OutputType )
+	{
+		case OUT_SMPS_CHPP_5521:
+		case OUT_SMPS_CHPP_8021:
+		case OUT_SMPS_NHPP_2032:
+		case OUT_SMPS_NHPP_1531:
+			return ( BRAODCAST_ID < pCfg->OutputChannel ) && ( pCfg->OutputChannel < MAX_SMPS_ID );
+		default:
+			return false;
+	}
+}
+
+/******************************************************************************
+ * @brief 새 SMPS 읽기 응답이 왔으면 가져간다.
+ *
+ * @param dt NULL이 아니면 직전에 가져간 뒤로 지난 실제 시간(s)을 넣는다.
+ * @return true: 새 응답을 가져감 (또는 SYNC_FALLBACK_MS 동안 응답이 없어 그냥 진행)
+ *****************************************************************************/
+static bool sync_take_new_read( control_loop_config_st const *pCfg, control_loop_instance_st *pInst, float *dt )
+{
+	const uint32_t seq = ModbusMasterGetReadSequence( pCfg->OutputChannel );
+	const uint32_t now = HAL_GetTick();
+	const uint32_t elapsed = now - pInst->SyncLastTick;
+
+	if( ( seq == pInst->MvReadSeq ) && ( elapsed < SYNC_FALLBACK_MS ) )
+	{
+		return false;
+	}
+
+	pInst->MvReadSeq = seq;
+	pInst->SyncLastTick = now;
+
+	if( dt )
+	{
+		float sec = elapsed * MULTIPLY_ms_TO_s;
+		if( sec < SYNC_DT_MIN_SEC ) sec = SYNC_DT_MIN_SEC;
+		if( sec > SYNC_DT_MAX_SEC ) sec = SYNC_DT_MAX_SEC;
+		*dt = sec;
+	}
+	return true;
+}
+
+/******************************************************************************
+ * @brief SMPS 쓰기 전에 통신이 확인한다 (OutputSmpsPrepareWrite).
+ *        이 SMPS로 출력하는 루프가 모두 최신 읽기 응답을 반영했으면 true.
+ *****************************************************************************/
+bool ControllerSmpsMvReady( uint8_t smps_id )
+{
+	const uint32_t seq = ModbusMasterGetReadSequence( smps_id );
+
+	for( int idx = 0; idx < MAX_CONTROL_LOOP; idx++ )
+	{
+		control_loop_config_st const *pCfg = &ControllerVars.Cfg[ idx ];
+
+		if( loop_uses_smps_sync( pCfg ) && ( pCfg->OutputChannel == smps_id )
+			&& ( ControllerVars.Inst[ idx ].MvReadSeq != seq ) )
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+/******************************************************************************
+ * @brief 제어 루프 하나 처리 (PV 갱신, 시작/출력 지연, 제어 계산)
+ *****************************************************************************/
+static void controller_loop_step( int loop_idx )
+{
+	bool pid_path = false;
+
 	do
 	{
 		control_loop_config_st *pCfg = &ControllerVars.Cfg[ loop_idx ];
 		control_loop_instance_st *pInst = &ControllerVars.Inst[ loop_idx ];
 
 		pInst->PV = get_temperature( pCfg, loop_idx ) + pCfg->TempOffset;
+
+		/* A PLC mode change can arrive without a disable cycle. */
+		if( pid_inst[ loop_idx ].Lag.Started &&
+			( pCfg->ControlType != CTRL_PID_LAG || pCfg->AutoTuneEnabled ) )
+		{
+			pid_inst[ loop_idx ].Lag = (phase_lag_st){ 0 };
+		}
 
 		if( pCfg->Enable && CFG.system.Run )
 		{
@@ -461,6 +579,7 @@ void ControllerTask( void )
 					case CTRL_PID:
 					case CTRL_2DOF_PID:
 					case CTRL_PID_PROD:
+					case CTRL_PID_LAG:
 					case CTRL_PI_SV_RATE:
 					case CTRL_PI_S_CURVE:
 					case CTRL_PI_COND_I:
@@ -471,6 +590,7 @@ void ControllerTask( void )
 					case CTRL_PI_ADAPTIVE:
 					case CTRL_PI_SPLIT:
 					case CTRL_PI_FUZZY:
+						pid_path = true;
 						pid_calculation( pCfg, pInst );
 						break;
 					case CTRL_ONOFF:
@@ -527,8 +647,14 @@ void ControllerTask( void )
 			AppTimer.Stop( &pInst->timerOutputDelay );
 		}
 
-		TICK_UP( loop_idx, MAX_CONTROL_LOOP );
-	} while( 0 );//loop_idx != 0 );
+		/* PID 계산을 하지 않은 경우(정지, 시작 지연, ON/OFF, BYPASS)는 MV가 늘 최신이므로
+		 * 새 읽기 응답을 바로 가져가 둔다. SMPS 쓰기가 기다리지 않게 하고,
+		 * 첫 PID 계산의 dt가 한 통신 주기가 되게 한다. */
+		if( !pid_path && loop_uses_smps_sync( pCfg ) )
+		{
+			( void )sync_take_new_read( pCfg, pInst, NULL );
+		}
+	} while( 0 );
 }
 
 /******************************************************************************
@@ -565,7 +691,7 @@ static void set_default_config( int32_t loop_idx )
 	pCfg->OutputMin = -1000;                // default: -1000     / Range: -1000 ~ 1000 ( * 0.1% )
 	pCfg->PWMFreq = 10;                     // default: 10        / Range: 0 ~ 60000 ( 0.1Hz )
 	pCfg->OutputDelay = 0;                  // default: 0         / Range: 0 ~ 999 (sec)
-	pCfg->ControlType = CTRL_PID_PROD;      // default: PID_PROD  / Range: 0 ~ 14 ( control_et )
+	pCfg->ControlType = CTRL_PID_PROD;      // default: PID_PROD  / Range: 0 ~ 15 ( control_et )
 	pCfg->CoolHeat = COOL_CTRL_MODE;        // default: COOL      / Range: COOL, HEAT
 	pCfg->StartDelay = 10;                  // default: 10        / Range: 0 ~ 999 (sec)
 	pCfg->SmpsLeakageCurrent = 100;         // default: 100       / Range: 0 ~ 60000 (mA)
@@ -792,11 +918,24 @@ static __RAM_FUNC int16_t pid_calculation( control_loop_config_st *pCfg, control
 
 	if( !pCfg || !pInst ) return 0;
 
-	const float dt = ( ( pCfg->ControlPeriod < MIN_CONTROL_PERIOD ) ? MIN_CONTROL_PERIOD : pCfg->ControlPeriod ) * MULTIPLY_ms_TO_s;
+	float dt = ( ( pCfg->ControlPeriod < MIN_CONTROL_PERIOD ) ? MIN_CONTROL_PERIOD : pCfg->ControlPeriod ) * MULTIPLY_ms_TO_s;
+	bool run = false;
 
-	if( AppTimer.IsExpired( &pInst->timerPIDPeriod ) )
+	if( loop_uses_smps_sync( pCfg ) )
+	{
+		/* 통신형 SMPS: SMPS 읽기 응답이 올 때마다 한 번 계산한다. ControlPeriod는 쓰지 않는다.
+		 * dt는 직전 계산부터 실제로 지난 시간이다. */
+		run = sync_take_new_read( pCfg, pInst, &dt );
+	}
+	else if( AppTimer.IsExpired( &pInst->timerPIDPeriod ) )
 	{
 		AppTimer.Start( &pInst->timerPIDPeriod, dt );
+		run = true;
+	}
+
+	if( run )
+	{
+		pInst->SyncDt = dt;
 
 		if( pCfg->AutoTuneEnabled )
 		{
@@ -824,7 +963,7 @@ static __RAM_FUNC int16_t pid_calculation( control_loop_config_st *pCfg, control
 				PID_instance_UpdateGains( pPid, pCfg );
 			}
 			/* 출력 상하한, 제어 주기, 입력 필터 계수는 모든 제어기에 반영한다. */
-			PID_instance_UpdateSettings( pPid, pCfg );
+			PID_instance_UpdateSettings( pPid, pCfg, dt );
 
 			PID_instance_Start( pPid, pv );
 
@@ -835,6 +974,9 @@ static __RAM_FUNC int16_t pid_calculation( control_loop_config_st *pCfg, control
 					break;
 				case CTRL_PID:				// 1: 일반 PID
 					pInst->MV = PID_core( pPid, sp, pv, pCfg->CoolHeat, pPid->Kp, pPid->Ti, AW_NONE );
+					break;
+				case CTRL_PID_LAG:			// 15: 일반 PID + 적응형 위상 지연
+					pInst->MV = PID_lag_calculate( pPid, pCfg, pInst, sp, pv );
 					break;
 				case CTRL_PI_SV_RATE:		// 3: SV 변화율 제한 PI (내부 SV를 일정 속도로 이동)
 					pInst->MV = PI_sv_rate_calculate( pPid, sp, pv, pCfg->CoolHeat );
@@ -1050,6 +1192,24 @@ static __RAM_FUNC float PID_core( pid_st *pPID, float sp, float pv, cool_heat_mo
 	pPID->v_prev = D_term;
 
 	return mv_final;
+}
+
+/* Type 15 keeps the raw PID diagnostics. Apply ALAG1 only to the
+ * synchronized CHPP-8021 PI command, within the configured output limits. */
+static __RAM_FUNC float PID_lag_calculate( pid_st *pPid, control_loop_config_st const *pCfg, control_loop_instance_st *pInst, float sp, float pv )
+{
+	const float mv = PID_core( pPid, sp, pv, pCfg->CoolHeat, pPid->Kp, pPid->Ti, AW_NONE );
+	if( pCfg->OutputType != OUT_SMPS_CHPP_8021 || !loop_uses_smps_sync( pCfg )
+		|| !pCfg->Pb || !pCfg->Ti || pCfg->Td || pInst->FaultStatus.All
+		|| !AppTimer.IsExpired( &pInst->timerOutputDelay )
+		|| mv <= pPid->u_min || mv >= pPid->u_max )
+	{
+		pPid->Lag = (phase_lag_st){ 0 };
+		return mv;
+	}
+
+	const float compensated = phase_lag_step( &pPid->Lag, mv, sp, pv, pPid->Ts );
+	return fminf( pPid->u_max, fmaxf( pPid->u_min, compensated ) );
 }
 
 /******************************************************************************
@@ -1652,9 +1812,10 @@ static void control_loop_get_diag( int loop_idx, controller_diag_st *diag )
 
 	diag->AppliedKp = pPid->AppliedKp;
 	diag->AppliedTi = pPid->AppliedTi;
-	diag->EstGain = pPid->Ad.EstGain;
-	diag->EstTau = pPid->Ad.EstTau;
-	diag->EstState = pPid->Ad.State;
+	const bool lag = pCfg->ControlType == CTRL_PID_LAG;
+	diag->EstGain = lag ? pPid->Lag.PoleSeconds : pPid->Ad.EstGain;
+	diag->EstTau = lag ? pPid->Lag.Period : pPid->Ad.EstTau;
+	diag->EstState = lag ? pPid->Lag.State : pPid->Ad.State;
 	diag->SvRef = pPid->SvRef;
 	diag->PTerm = pPid->PTerm;
 	diag->ITerm = pPid->ITerm;
@@ -1747,6 +1908,7 @@ static __RAM_FUNC void PID_instance_Init( pid_st *pPid, control_loop_config_st *
 	pPid->SP_ref_prev = 0.0f;
 
 	pPid->I = 0.0f;
+	pPid->Lag = (phase_lag_st){ 0 };
 
 	pPid->p0 = (2.0f * pPid->Kp * pPid->Td) / pPid->Ts;
 	pPid->b  = (2.0f * pPid->lambda * pPid->Td) / pPid->Ts;
@@ -1797,6 +1959,7 @@ static __RAM_FUNC void PID_instance_UpdateGains( pid_st *pPid, control_loop_conf
 
 	if( ( pPid->Kp == kp ) && ( pPid->Ti == ti ) && ( pPid->Td == td ) ) return;
 
+	pPid->Lag = (phase_lag_st){ 0 };
 	pPid->Kp = kp;
 	pPid->Ti = ti;
 	pPid->Td = td;
@@ -1816,13 +1979,15 @@ static __RAM_FUNC void PID_instance_UpdateGains( pid_st *pPid, control_loop_conf
  * @brief 운전 중 바뀐 출력 상하한, 제어 주기, 입력 필터 계수를 반영한다.
  *        이전에는 정지 상태(PID_instance_Init)에서만 갱신되었다.
  *        적분값, SV/PV 이력은 그대로 둔다.
+ *
+ * @param Ts 이번 계산의 주기 (s). ControlPeriod, 또는 SMPS 통신 동기일 때 실제로 잰 주기.
  ******************************************************************************/
-static __RAM_FUNC void PID_instance_UpdateSettings( pid_st *pPid, control_loop_config_st const *pCfg )
+static __RAM_FUNC void PID_instance_UpdateSettings( pid_st *pPid, control_loop_config_st const *pCfg, float Ts )
 {
 	if( !pPid || !pCfg ) return;
 
 	pPid->alpha = pCfg->InputFilterCoeff * MULTIPLY_PERCENT_TO_FLOAT;
-	pPid->Ts = ( ( pCfg->ControlPeriod < MIN_CONTROL_PERIOD ) ? MIN_CONTROL_PERIOD : pCfg->ControlPeriod ) * MULTIPLY_ms_TO_s;
+	pPid->Ts = Ts;
 	pPid->u_min = pCfg->OutputMin * MULTIPLY_PERMIL_TO_FLOAT;
 	pPid->u_max = pCfg->OutputMax * MULTIPLY_PERMIL_TO_FLOAT;
 

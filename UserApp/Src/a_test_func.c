@@ -1484,12 +1484,22 @@ static void tf_cmd_log( const char * s )
 			OutputRequestSmpsRead( OUT_SMPS_CHPP_8021, tf.log.smps_id );
 		}
 
-		test_func_emit( "<LOG START OK PERIOD_MS=100 COLUMNS=%d CL=1 SMPS_ID=%u SOURCE=%s BUILD=%06lX CFG_REV=%04X CONTROL_TYPE=%u\r\n",
+		const control_et type = pCfg->ControlType;
+		const char *detail = "";
+		switch( type )
+		{
+			case CTRL_PID_PROD:    detail = " CTRL=PID_PROD"; break;
+			case CTRL_PID:         detail = " CTRL=PID"; break;
+			case CTRL_PI_ADAPTIVE: detail = " CTRL=PI_ADAPTIVE EST10=GAIN,TAU,STATE"; break;
+			case CTRL_PID_LAG:     detail = " CTRL=PID_ALAG1 EST15=POLE_S,PERIOD,STATE"; break;
+			default: break;
+		}
+		test_func_emit( "<LOG START OK PERIOD_MS=100 COLUMNS=%d CL=1 SMPS_ID=%u SOURCE=%s BUILD=%06lX CFG_REV=%04X CONTROL_TYPE=%u FW=TCM1_MULTI1%s\r\n",
 			TF_LOG_COLUMNS, ( unsigned int )tf.log.smps_id,
 			tf.log.manual ? "MANUAL" : "CL_CONFIG",
 			( unsigned long )CFG_BUILD_DATE,
 			( unsigned int )CFG_REVISION,
-			( unsigned int )Controller.GetConfig( 0 )->ControlType );
+			( unsigned int )type, detail );
 		if( CDC.Write( ( const uint8_t * )tf_log_csv_header,
 			( uint32_t )strlen( tf_log_csv_header ) ) != strlen( tf_log_csv_header ) )
 		{

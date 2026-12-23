@@ -83,12 +83,13 @@ typedef enum __packed control_type_enum_Tag
 	CTRL_PI_FUZZY,			// 12: PI with fuzzy gain multipliers
 	CTRL_ONOFF,				// 13: On/Off
 	CTRL_BYPASS,			// 14: MV from PLC
+	CTRL_PID_LAG = 15,		// General PID with adaptive phase lag for CHPP-8021 PI
 
 	/* Not selectable by PLC */
-	CTRL_SLIDING,			// 15
 	CTRL_NN,				// 16
 	CTRL_FULL_TEST,			// 17
 	CTRL_HALF_TEST,			// 18
+	CTRL_SLIDING,			// 19 (reserved)
 
 	control_et_max = 0xffff
 } control_et;
@@ -143,7 +144,7 @@ typedef struct __packed control_loop_config_struct_Tag
 	int16_t OutputMin;              // default: -1000     / Range: -1000 ~ 1000 ( * 0.1% )
 	uint16_t PWMFreq;               // default: 10        / Range: 0 ~ 60000 ( 0.1Hz )
 	uint16_t OutputDelay;           // default: 0         / Range: 0 ~ 999 (sec)
-	control_et ControlType:16;      // default: PID_PROD  / Range: 0 ~ 14 ( control_et )
+	control_et ControlType:16;      // default: PID_PROD  / Range: 0 ~ 15 ( control_et )
 	cool_heat_mode_et CoolHeat:16;  // default: Cool      / Range: COOL : 0, Heat : 1
 	uint16_t StartDelay;            // default: 10        / Range: 0 ~ 999 (sec)
 	uint16_t SmpsLeakageCurrent;    // default: 100       / Range: 0 ~ 65535 (mA)

@@ -13,6 +13,7 @@
 /** INCLUDES *****************************************************************/
 /*****************************************************************************/
 #include "UserApp.h"
+#include "a_phase_lag.h"
 
 /*****************************************************************************/
 /** MACRO DEFINITIONS ********************************************************/
@@ -244,6 +245,8 @@ typedef struct {
 	// Values of the last calculation, for logging
 	float AppliedKp, AppliedTi;
 	float SvRef, PTerm, ITerm, DTerm, MvCalc;
+
+	phase_lag_st Lag;  // ControlType 15, independent per loop
 } pid_st;
 
 
@@ -274,6 +277,7 @@ static __RAM_FUNC void PID_instance_UpdateSettings( pid_st *pPid, control_loop_c
 static __RAM_FUNC float PID2DOF_Calculate_backward_euler( pid_st *pPID, float sp, float pv, cool_heat_mode_et cool_heat );
 static __RAM_FUNC float PID_core( pid_st *pPID, float sp, float pv, cool_heat_mode_et cool_heat, float Kp, float Ti, anti_windup_et aw );
 static __RAM_FUNC void PID_instance_Start( pid_st *pPid, float pv );
+static __RAM_FUNC float PID_lag_calculate( pid_st *pPid, control_loop_config_st const *pCfg, control_loop_instance_st *pInst, float sp, float pv );
 static __RAM_FUNC float PID_production_calculate( pid_st *pPid, control_loop_config_st const *pCfg, control_loop_instance_st *pInst, float dt, float sp, float pv );
 static __RAM_FUNC float PI_sv_rate_calculate( pid_st *pPid, float sp, float pv, cool_heat_mode_et cool_heat );
 static __RAM_FUNC float gs_interpolate( float const points[ GS_POINT_COUNT ], float const table[ GS_POINT_COUNT ], float x );
@@ -549,6 +553,13 @@ static void controller_loop_step( int loop_idx )
 
 		pInst->PV = get_temperature( pCfg, loop_idx ) + pCfg->TempOffset;
 
+		/* A PLC mode change can arrive without a disable cycle. */
+		if( pid_inst[ loop_idx ].Lag.Started &&
+			( pCfg->ControlType != CTRL_PID_LAG || pCfg->AutoTuneEnabled ) )
+		{
+			pid_inst[ loop_idx ].Lag = (phase_lag_st){ 0 };
+		}
+
 		if( pCfg->Enable && CFG.system.Run )
 		{
 			if( !AppTimer.IsRun( &pInst->timerStartDelay ) )
@@ -568,6 +579,7 @@ static void controller_loop_step( int loop_idx )
 					case CTRL_PID:
 					case CTRL_2DOF_PID:
 					case CTRL_PID_PROD:
+					case CTRL_PID_LAG:
 					case CTRL_PI_SV_RATE:
 					case CTRL_PI_S_CURVE:
 					case CTRL_PI_COND_I:
@@ -679,7 +691,7 @@ static void set_default_config( int32_t loop_idx )
 	pCfg->OutputMin = -1000;                // default: -1000     / Range: -1000 ~ 1000 ( * 0.1% )
 	pCfg->PWMFreq = 10;                     // default: 10        / Range: 0 ~ 60000 ( 0.1Hz )
 	pCfg->OutputDelay = 0;                  // default: 0         / Range: 0 ~ 999 (sec)
-	pCfg->ControlType = CTRL_PID_PROD;      // default: PID_PROD  / Range: 0 ~ 14 ( control_et )
+	pCfg->ControlType = CTRL_PID_PROD;      // default: PID_PROD  / Range: 0 ~ 15 ( control_et )
 	pCfg->CoolHeat = COOL_CTRL_MODE;        // default: COOL      / Range: COOL, HEAT
 	pCfg->StartDelay = 10;                  // default: 10        / Range: 0 ~ 999 (sec)
 	pCfg->SmpsLeakageCurrent = 100;         // default: 100       / Range: 0 ~ 60000 (mA)
@@ -963,6 +975,9 @@ static __RAM_FUNC int16_t pid_calculation( control_loop_config_st *pCfg, control
 				case CTRL_PID:				// 1: 일반 PID
 					pInst->MV = PID_core( pPid, sp, pv, pCfg->CoolHeat, pPid->Kp, pPid->Ti, AW_NONE );
 					break;
+				case CTRL_PID_LAG:			// 15: 일반 PID + 적응형 위상 지연
+					pInst->MV = PID_lag_calculate( pPid, pCfg, pInst, sp, pv );
+					break;
 				case CTRL_PI_SV_RATE:		// 3: SV 변화율 제한 PI (내부 SV를 일정 속도로 이동)
 					pInst->MV = PI_sv_rate_calculate( pPid, sp, pv, pCfg->CoolHeat );
 					break;
@@ -1177,6 +1192,24 @@ static __RAM_FUNC float PID_core( pid_st *pPID, float sp, float pv, cool_heat_mo
 	pPID->v_prev = D_term;
 
 	return mv_final;
+}
+
+/* Type 15 keeps the raw PID diagnostics. Apply ALAG1 only to the
+ * synchronized CHPP-8021 PI command, within the configured output limits. */
+static __RAM_FUNC float PID_lag_calculate( pid_st *pPid, control_loop_config_st const *pCfg, control_loop_instance_st *pInst, float sp, float pv )
+{
+	const float mv = PID_core( pPid, sp, pv, pCfg->CoolHeat, pPid->Kp, pPid->Ti, AW_NONE );
+	if( pCfg->OutputType != OUT_SMPS_CHPP_8021 || !loop_uses_smps_sync( pCfg )
+		|| !pCfg->Pb || !pCfg->Ti || pCfg->Td || pInst->FaultStatus.All
+		|| !AppTimer.IsExpired( &pInst->timerOutputDelay )
+		|| mv <= pPid->u_min || mv >= pPid->u_max )
+	{
+		pPid->Lag = (phase_lag_st){ 0 };
+		return mv;
+	}
+
+	const float compensated = phase_lag_step( &pPid->Lag, mv, sp, pv, pPid->Ts );
+	return fminf( pPid->u_max, fmaxf( pPid->u_min, compensated ) );
 }
 
 /******************************************************************************
@@ -1779,9 +1812,10 @@ static void control_loop_get_diag( int loop_idx, controller_diag_st *diag )
 
 	diag->AppliedKp = pPid->AppliedKp;
 	diag->AppliedTi = pPid->AppliedTi;
-	diag->EstGain = pPid->Ad.EstGain;
-	diag->EstTau = pPid->Ad.EstTau;
-	diag->EstState = pPid->Ad.State;
+	const bool lag = pCfg->ControlType == CTRL_PID_LAG;
+	diag->EstGain = lag ? pPid->Lag.PoleSeconds : pPid->Ad.EstGain;
+	diag->EstTau = lag ? pPid->Lag.Period : pPid->Ad.EstTau;
+	diag->EstState = lag ? pPid->Lag.State : pPid->Ad.State;
 	diag->SvRef = pPid->SvRef;
 	diag->PTerm = pPid->PTerm;
 	diag->ITerm = pPid->ITerm;
@@ -1874,6 +1908,7 @@ static __RAM_FUNC void PID_instance_Init( pid_st *pPid, control_loop_config_st *
 	pPid->SP_ref_prev = 0.0f;
 
 	pPid->I = 0.0f;
+	pPid->Lag = (phase_lag_st){ 0 };
 
 	pPid->p0 = (2.0f * pPid->Kp * pPid->Td) / pPid->Ts;
 	pPid->b  = (2.0f * pPid->lambda * pPid->Td) / pPid->Ts;
@@ -1924,6 +1959,7 @@ static __RAM_FUNC void PID_instance_UpdateGains( pid_st *pPid, control_loop_conf
 
 	if( ( pPid->Kp == kp ) && ( pPid->Ti == ti ) && ( pPid->Td == td ) ) return;
 
+	pPid->Lag = (phase_lag_st){ 0 };
 	pPid->Kp = kp;
 	pPid->Ti = ti;
 	pPid->Td = td;

@@ -22,7 +22,8 @@
 /** MACRO DEFINITIONS ********************************************************/
 /*****************************************************************************/
 
-#define TX_WAIT_DELAY 0.05f
+#define SMPS_REPLY_GAP_SEC 0.010f   // 정상 응답 처리 후 다음 요청까지 대기
+#define SMPS_GUARD_SEC     0.050f   // 브로드캐스트 또는 응답 검증 실패 시 기존 간격 유지
 //#define RECEIVE_TIMEOUT 2.0f  // 장석주D 요청 (정성민B) 2025-09-09
 #define RECEIVE_TIMEOUT 0.5f
 
@@ -140,6 +141,7 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 	Modbus_Rx_st modbus_rx = SmpsCmd->modbus_rx;
 	mbm_status_et mbm_status = MBM_NOT_COMPLETED;
 	uint8_t read_ok = 0;
+	float tx_wait_delay = SMPS_GUARD_SEC;
 	enum { MBM_INIT, QUERY_TO_SLAVE, RX_WAIT, RX_PARSER, TX_WAIT } stage = SmpsCmd->mbm_stage;
 
 	float comm_fail_timeout = 60.0f;
@@ -217,7 +219,7 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 
 			if( SmpsCmd->smps_id == 0 )
 			{
-				AppTimer.Start( &timerTxWait, TX_WAIT_DELAY );
+				AppTimer.Start( &timerTxWait, SMPS_GUARD_SEC );
 				stage = TX_WAIT;
 			}
 			else
@@ -281,6 +283,7 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 			}
 			else
 			{
+				tx_wait_delay = SMPS_REPLY_GAP_SEC;
 				// Restart Comm. Warning timer when normal response frame received
 				AppTimer.Start( &timerCommTransactionTimeout, comm_fail_timeout );
 				modbus_rx.starting_address_read = SmpsCmd->mbm_addr;
@@ -308,7 +311,7 @@ static mbm_status_et modbus_master( smps_cmd_st* SmpsCmd )
 				smps_last_read_failed[ SmpsCmd->smps_id ] = read_ok ? 0 : 1;
 			}
 
-			AppTimer.Start( &timerTxWait, TX_WAIT_DELAY );
+			AppTimer.Start( &timerTxWait, tx_wait_delay );
 			stage = TX_WAIT;
 			break;
 

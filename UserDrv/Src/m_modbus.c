@@ -16,6 +16,7 @@
 /** INCLUDES *****************************************************************/
 /*****************************************************************************/
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -438,15 +439,36 @@ uint16_t modbus_exception_response( uint8_t protocol, Modbus_Rx_st *modbus_rx, u
 	return ( tx_cnt );
 }
 
+/* A valid CRC only covers the bytes received. Check the complete RTU request
+ * before decoding any fields, so a short write cannot consume the CRC or
+ * unused receive buffer bytes as register values. */
+static bool rtu_request_length_valid( uint8_t const *frame, uint16_t length )
+{
+	uint16_t count_index;
+	switch( frame[ 1 ] )
+	{
+		case Modbus_FunCode_Force_Multiple_Coils:
+		case Modbus_FunCode_Preset_Multiple_Reg:
+			count_index = 6U;
+			break;
+		case Modbus_FunCode_Read_Write_4X_Reg:
+			count_index = 10U;
+			break;
+		default:
+			/* Supported reads and single writes have a fixed RTU length. */
+			return length == 8U;
+	}
+
+	/* The byte count follows the two-byte write quantity. Exclude both CRC bytes. */
+	if( length < count_index + 3U ) return false;
+	const uint16_t quantity = ( ( uint16_t )frame[ count_index - 2U ] << 8 ) | frame[ count_index - 1U ];
+	const uint32_t bytes = ( frame[ 1 ] == Modbus_FunCode_Force_Multiple_Coils )
+		? ( quantity + 7U ) / 8U : 2U * quantity;
+	return quantity != 0U && frame[ count_index ] == bytes && length == count_index + 1U + bytes + 2U;
+}
+
 /******************************************************************************
- * @brief 
- * 
- * @param frame_format 
- * @param rx_buf 
- * @param rx_cnt 
- * @param db 
- * @param modbus_rx 
- * @return Modbus_ExCode_et 
+ * @brief Check and decode a Modbus slave request.
  *****************************************************************************/
 Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *rx_buf, uint16_t rx_cnt, DataBlock_st const *db,
 										   Modbus_Rx_st *modbus_rx )
@@ -526,6 +548,11 @@ Modbus_ExCode_et MbSlaveCheckRequestFrame( int8_t frame_format, uint8_t const *r
 		    || ( modbus_rx->function_code == Modbus_FunCode_Read_Write_4X_Reg ) /*	0x17	*/
 		    )
 		{
+			if( frame_format == 'R' && !rtu_request_length_valid( rx_buf, rx_cnt ) )
+			{
+				return Modbus_ExCode_Illegal_DataValue;
+			}
+
 			if( ( modbus_rx->function_code == Modbus_FunCode_Read_Coil_Status )
 				|| ( modbus_rx->function_code == Modbus_FunCode_Read_Input_Status )
 				|| ( modbus_rx->function_code == Modbus_FunCode_Read_Holding_Reg )

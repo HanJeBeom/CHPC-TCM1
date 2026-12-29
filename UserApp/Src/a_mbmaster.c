@@ -386,13 +386,6 @@ void ModbusMasterTask( void )
 {
 	static uint8_t cmd_idx = 0;
 
-	/* 빈 칸은 한 번에 건너뛴다. 이 함수는 제어 태스크에서 1 ms마다 불리므로
-	 * 빈 칸마다 한 번씩 넘기면 32칸을 한 바퀴 도는 데만 약 30 ms가 더 걸린다. */
-	for( int i = 0; ( i < MAX_SMPS_CMD ) && ( SMPSCMD[ cmd_idx ].smps_func == SMPS_CMD_NONE ); i++ )
-	{
-		TICK_UP( cmd_idx, MAX_SMPS_CMD );
-	}
-
 	if( SMPSCMD[ cmd_idx ].smps_func != SMPS_CMD_NONE )
 	{
 		mbm_status_et status = MBM_NOT_COMPLETED;
@@ -415,5 +408,9 @@ void ModbusMasterTask( void )
 		default:
 			break;
 		}
+	}
+	else
+	{
+		TICK_UP( cmd_idx, MAX_SMPS_CMD );
 	}
 }
